@@ -588,6 +588,7 @@ class Record:
     # them. An empty list and a missing key are the same reading here and are
     # allowed to be: a run with no phases has none, whenever it was written.
     phases: list[Phase] = field(default_factory=list)
+    failure: dict = field(default_factory=dict)
 
     def as_dict(self) -> dict:
         d = asdict(self)
@@ -645,7 +646,8 @@ def read(session_id: str) -> Record:
                   loop_stops=int(raw.get("loop_stops") or 0),
                   config=raw.get("config") or {},
                   nodes=nodes,
-                  phases=phases)
+                  phases=phases,
+                  failure=raw.get("failure") or {})
 
 
 def now() -> str:
@@ -748,6 +750,7 @@ def record_for(session_id: str, resolved: Resolved, result, spawns,
         config=resolved.as_dict(),
         nodes=nodes,
         phases=list(phases or []),
+        failure=dict(getattr(result, "failure", None) or {}),
     )
 
 

@@ -10,6 +10,7 @@ import pytest
 from onecli import chat, tasks
 from onecli.config import Backend
 from test_interactive import loop as interactive_loop  # noqa: F401
+from privacy import assert_private
 
 
 
@@ -84,6 +85,13 @@ def test_chat_shell_uses_workspace(tmp_path):
     assert 'workspace-value' in c.err.getvalue()
 
 
+def test_chat_shell_stages_output_without_terminal_control(tmp_path):
+    c = make_chat(tmp_path)
+    chat.shell(c, "!printf '\\033[1;32mgreen\\033[0m\\n'")
+    assert 'green' in c.staged[-1]
+    assert '\x1b' not in c.staged[-1]
+
+
 def test_default_worker_never_adds_bypass():
     argv, _ = tasks.build_runner_cmd('one', 'work')
     assert 'bypassPermissions' not in argv
@@ -124,7 +132,6 @@ def test_agent_reply_is_inert_by_default(tmp_path):
 
 def test_chat_history_is_private(tmp_path, monkeypatch):
     import os
-    import stat
     c = make_chat(tmp_path)
     history = tmp_path / 'history-state' / 'chat_history'
     rl = SimpleNamespace(get_current_history_length=lambda: 1,
@@ -140,8 +147,8 @@ def test_chat_history_is_private(tmp_path, monkeypatch):
     finally:
         os.umask(old)
     assert history.read_text() == 'private chat prompt\n'
-    assert stat.S_IMODE(history.stat().st_mode) == 0o600
-    assert stat.S_IMODE(history.parent.stat().st_mode) == 0o700
+    assert_private(history)
+    assert_private(history.parent)
 
 
 def test_agent_can_read_own_spill_but_not_write_it(tmp_path):

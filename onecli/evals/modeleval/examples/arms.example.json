@@ -1,0 +1,19 @@
+{
+  "defaults": {
+    "server_bin": "/opt/llama.cpp/build/bin/llama-server",
+    "flags": ["-fa", "on", "-ngl", "99"],
+    "ctx": 131072,
+    "seeds": [1000, 1001, 1002],
+    "depths": [512, 8192, 32768],
+    "speed_reps": 3,
+    "phases": ["speed", "quality", "tools", "agent"]
+  },
+  "arms": [
+    {"name": "model-a-q4", "model": "/models/model-a-Q4_K_M.gguf", "model_sha256": "auto",
+     "template": "/models/model-a.jinja", "template_sha256": "auto", "port": 18680},
+    {"name": "model-b-q8", "model": "/models/model-b-Q8_0.gguf", "model_sha256": "auto",
+     "port": 18681, "max_tokens": {"off": 2048, "on": 32768}},
+    {"name": "already-running", "base": "http://127.0.0.1:18690", "alias": "served-name",
+     "phases": ["quality", "tools"], "model_sha256": "declared-by-operator"}
+  ]
+}

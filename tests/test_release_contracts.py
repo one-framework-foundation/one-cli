@@ -3,7 +3,6 @@ import json
 import os
 from pathlib import Path
 import re
-import stat
 from types import SimpleNamespace
 
 import pytest
@@ -12,6 +11,7 @@ from onecli import media
 from onecli._vendor import dropins as presence
 from onecli.senses import capabilities, eye, logbook, router
 from onecli.senses.base import Outcome
+from privacy import assert_private
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -68,8 +68,8 @@ def test_failed_first_attachment_log_is_private_under_umask_022(monkeypatch, tmp
                          caps=capabilities.Capabilities(), fallback=False)
     finally:
         os.umask(previous)
-    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert_private(path.parent)
+    assert_private(path)
     row = json.loads(path.read_text())
     assert row['path'] == attachment.path
     assert row['backend'] == 'blind' and row['ok'] is False

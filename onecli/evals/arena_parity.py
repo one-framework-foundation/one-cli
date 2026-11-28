@@ -27,7 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .. import config, harnesses
+from .. import config, harnesses, secureio
 from . import bench
 from ..harnesses import ABSENT, MATCHED, PARITY_DIMENSIONS
 
@@ -301,7 +301,8 @@ def _probe_once(harness: harnesses.Harness, backend: config.Backend,
     ws = cell_root / "ws"
     cfg = cell_root / "cfg"
     ws.mkdir(parents=True)
-    cfg.mkdir(parents=True, mode=0o700)
+    with secureio.directory(cfg, create=True, private=True):
+        pass
     try:
         (ws / PROBE_FILE).write_text(PROBE_SECRET + "\n")
         before = _list_ws(ws)

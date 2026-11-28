@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import re
 import sys
 from pathlib import Path
@@ -36,7 +37,9 @@ def project_config() -> dict:
         return match.group(1)
 
     scripts = dict(re.findall(r'^([\w-]+)\s*=\s*"([^"]+)"', scripts_text, re.MULTILINE))
-    return {"version": value("version"), "requires-python": value("requires-python"), "scripts": scripts}
+    dependency_match = re.search(r'^dependencies\s*=\s*(\[[^\n]*\])', project_text, re.MULTILINE)
+    dependencies = ast.literal_eval(dependency_match.group(1)) if dependency_match else []
+    return {"dependencies": dependencies, "version": value("version"), "requires-python": value("requires-python"), "scripts": scripts}
 
 
 def project_facts(project: dict) -> str:
@@ -47,7 +50,8 @@ def project_facts(project: dict) -> str:
     return "\n".join(
         (
             f"`v{project['version']}` · Python `{project['requires-python']}` · "
-            "standard-library runtime.",
+            + ("runtime dependencies: " + ", ".join(f"`{dep}`" for dep in project["dependencies"]) + "."
+             if project.get("dependencies") else "standard-library runtime."),
             "",
             f"Installed commands: {commands}.",
         )

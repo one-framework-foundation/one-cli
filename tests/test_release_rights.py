@@ -373,6 +373,7 @@ def _fixture_repo(tmp_path):
     for name in ('build-release.py', 'check-release-rights.py', 'leak-scan.py'):
         shutil.copy2(source / 'scripts' / name, root / 'scripts' / name)
     shutil.copy2(source / 'LICENSE.md', root / 'LICENSE.md')
+    shutil.copy2(source / '.gitattributes', root / '.gitattributes')
     (root / 'pyproject.toml').write_text(
         '[build-system]\n'
         'requires = ["setuptools>=77"]\n'
@@ -478,3 +479,11 @@ def test_build_and_admission_scripts_work_as_a_pair(tmp_path):
         cwd=root, capture_output=True, text=True)
     assert blocked.returncode != 0
     assert 'artifact hashes differ' in blocked.stderr or 'artifact hashes do not match' in blocked.stderr
+
+
+def test_checkouts_keep_lf_so_pinned_hashes_hold():
+    # core.autocrlf on Windows would rewrite shipped bytes to CRLF.
+    import subprocess
+    out = subprocess.run(['git', 'check-attr', 'eol', '--', 'LICENSE.md'], cwd=Path(__file__).resolve().parents[1],
+                         capture_output=True, text=True, check=True).stdout
+    assert out.strip().endswith('eol: lf')

@@ -4,14 +4,13 @@ import base64
 import binascii
 import json
 import math
-import os
 from pathlib import Path
-import selectors
 import shutil
-import signal
 import subprocess
 import tempfile
 import time
+
+from onecli import pipereader, proctree
 
 from .shell import SandboxError, _directory, _copy
 from .quota import prepare, QuotaLimits
@@ -112,43 +111,46 @@ def run_bounded_shell(source, staging_root, command, *, artifacts=(), workspace_
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                        close_fds=True, start_new_session=True)
             launch.authorize(timeout=5)
-            with selectors.DefaultSelector() as poll:
-                poll.register(process.stdout, selectors.EVENT_READ, True)
-                poll.register(process.stderr, selectors.EVENT_READ, False)
+            # Thread-backed on Windows, where select() refuses pipes.
+            reader = pipereader.Reader({'stdout': process.stdout, 'stderr': process.stderr})
+            try:
                 stderr_bytes = 0
-                while poll.get_map():
+                while reader.open:
                     left = deadline - time.monotonic()
                     if left <= 0:
                         timed_out = True
                         break
-                    for key, _ in poll.select(min(left, .1)):
-                        chunk = os.read(key.fileobj.fileno(), 65536)
-                        if not chunk:
-                            poll.unregister(key.fileobj)
-                        elif key.data:
-                            if len(data) + len(chunk) > wire_limit:
-                                output_limited = True
-                                break
-                            data.extend(chunk)
-                        else:
-                            stderr_bytes += len(chunk)
-                            if stderr_bytes > 65536:
-                                output_limited = True
-                                break
-                    if output_limited:
-                        break
+                    item = reader.get(min(left, .1))
+                    if item is None or not item[1]:
+                        continue
+                    name, chunk = item
+                    if name == 'stdout':
+                        if len(data) + len(chunk) > wire_limit:
+                            output_limited = True
+                            break
+                        data.extend(chunk)
+                    else:
+                        stderr_bytes += len(chunk)
+                        if stderr_bytes > 65536:
+                            output_limited = True
+                            break
                 if not (timed_out or output_limited):
                     try:
                         process.wait(timeout=max(.001, deadline - time.monotonic()))
                     except subprocess.TimeoutExpired:
                         timed_out = True
+            finally:
+                reader.close(pipes=False)
         finally:
             try:
                 launch.cleanup()
             finally:
                 if process is not None:
                     if process.poll() is None:
-                        os.killpg(process.pid, signal.SIGKILL)
+                        try:
+                            proctree.kill_group(process.pid)
+                        except ProcessLookupError:
+                            pass
                     process.wait()
                     process.stdout.close()
                     process.stderr.close()

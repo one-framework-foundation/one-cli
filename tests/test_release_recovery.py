@@ -2,15 +2,18 @@
 import importlib
 import json
 import multiprocessing
+import os
 import shutil
 import sqlite3
 import time
+import sys
 from pathlib import Path
 
 import pytest
 
 from onecli import session
 from onecli.budget import BudgetExceeded, RequestBudget
+from privacy import assert_private
 
 
 def _append_records(root, worker):
@@ -80,8 +83,13 @@ def test_offline_restore_preserves_state_and_budget(tmp_path, monkeypatch):
     assert session.load_draft("restore") == "unsent text"
     assert (restored / "config.json").read_bytes() == config.read_bytes()
     assert (restored / "attachment.txt").read_bytes() == attachment.read_bytes()
-    assert (restored / "config.json").stat().st_mode & 0o777 == 0o600
-    assert session.path_for("restore").stat().st_mode & 0o777 == 0o600
+    if os.name != "nt":
+        # The operator's copy (copytree, copy2) keeps POSIX mode bits. It
+        # copies no Windows ACL, and one-cli never rewrites config.json here,
+        # so on Windows the copy inherits the restore folder's ACL.
+        assert_private(restored / "config.json")
+        # Likewise the session file: one-cli reads it without rewriting it.
+        assert_private(session.path_for("restore"))
     recovered = RequestBudget(restored / "budget.sqlite", "1", create=False)
     with pytest.raises(BudgetExceeded):
         recovered.reserve("after-restore", ".26")
@@ -116,8 +124,10 @@ def test_restored_job_log_survives_new_job(tmp_path):
     old.write_text("retained output")
     store = JobStore("restored", root)
     try:
-        job = store.start("printf new-output", str(tmp_path))
-        job.proc.wait(timeout=5)
+        # Jobs run PowerShell on Windows, which also starts slower.
+        command = "Write-Output new-output" if sys.platform == "win32" else "printf new-output"
+        job = store.start(command, str(tmp_path))
+        job.proc.wait(timeout=30)
         store.poll()
         assert old.read_text() == "retained output"
         assert "new-output" in store.output(job.id)

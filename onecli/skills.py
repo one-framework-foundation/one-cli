@@ -67,7 +67,7 @@ def _frontmatter(text: str) -> dict:
 
 def _read(path: Path, project: bool) -> str:
     if not project:
-        return path.read_text(errors="replace")
+        return path.read_text(encoding="utf-8", errors="replace")
     with secureio.text_file(path, errors="replace") as fh:
         return fh.read()
 

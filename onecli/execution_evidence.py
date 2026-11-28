@@ -25,7 +25,7 @@ _channel: EvidenceChannel | None = None
 class EvidenceChannel:
     def __init__(self, fd: int, turn_id: str):
         if not turn_id or not isinstance(turn_id, str):
-            raise ValueError("executor evidence requires bridge turn identity")
+            raise ValueError("executor evidence requires an invoking turn identity")
         os.set_inheritable(fd, False)
         self.fd, self.turn_id = fd, turn_id
         self.session_id: str | None = None

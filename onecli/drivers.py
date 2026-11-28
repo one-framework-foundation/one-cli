@@ -66,7 +66,7 @@ NOT_A_DRIVER = {
 
 # Tools a parent must hold before it may hand its workspace to a CLI whose
 # surface we cannot narrow.
-MUTATING_TOOLS = ("write", "edit", "bash")
+MUTATING_TOOLS = ("write", "edit", "bash", "powershell")
 
 # Harnesses whose adapter actually acts on `Cell.read_only`. Deliberately
 # short: `_gptme_build` passes `-t read,shell` for a read-only cell, and a

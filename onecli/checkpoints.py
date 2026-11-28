@@ -29,7 +29,9 @@ import tempfile
 import time
 import uuid
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+
+from onecli.proctree import windows_process_exists as _windows_process_exists
 
 
 @dataclass
@@ -47,6 +49,7 @@ class Checkpoint:
     # Every path on disk at capture, ignored files included: undo never
     # unlinks one of these, whatever the turn did to the ignore rules.
     pre_turn_files: set[str] = field(default_factory=set)
+    pre_turn_untracked: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -99,6 +102,9 @@ def backup_root() -> str:
 
 
 def _alive(pid: int) -> bool:
+    # On Windows os.kill(pid, 0) sends Ctrl+C to the console group of pid.
+    if sys.platform == "win32":
+        return _windows_process_exists(pid)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -222,7 +228,7 @@ class RollbackResult:
 class CheckpointManager:
     """Manages workspace snapshots and rollbacks for a session."""
 
-    def __init__(self, workspace: str, sid: str = ""):
+    def __init__(self, workspace: str, sid: str = "", *, sweep_stale: bool = True):
         source = Path(os.path.abspath(workspace))
         self.workspace = os.path.realpath(source)
         # Remember both the supplied path and its resolved target: initially
@@ -241,7 +247,7 @@ class CheckpointManager:
         self.last_error = ""
         self._owned = False
         self.is_git, self.git_root = self._check_git()
-        if backup_root() not in _swept:
+        if sweep_stale and backup_root() not in _swept:
             _swept.add(backup_root())
             try:
                 sweep(keep=self.sid)
@@ -333,15 +339,14 @@ class CheckpointManager:
                     )
                 # Never write untracked secrets into Git's object database.
                 # Explicit literal pathspecs preserve arbitrary filenames.
-                untracked = subprocess.check_output(
+                untracked = set(subprocess.check_output(
                     ["git", "ls-files", "--others", "--exclude-standard", "-z"],
                     cwd=self.workspace, env=env,
-                ).decode(errors="surrogateescape").split("\0")
-                exclusions = [f":(exclude,literal){name}" for name in untracked
-                              if name and _secret_name(name)]
-                for name in untracked:
-                    if name and _secret_name(name):
-                        print(f"checkpoint: skipping untracked secret file: {name!r}", file=sys.stderr)
+                ).decode(errors="surrogateescape").split("\0")) - {""}
+                secrets = sorted(name for name in untracked if _secret_name(name))
+                exclusions = [f":(exclude,literal){name}" for name in secrets]
+                for name in secrets:
+                    print(f"checkpoint: skipping untracked secret file: {name!r}", file=sys.stderr)
                 # Names only, never contents: tracked, untracked and ignored
                 # paths that undo must leave in place.
                 listed = subprocess.check_output(
@@ -352,7 +357,7 @@ class CheckpointManager:
                 )
                 pre_turn = {name for name in listed.decode(errors="surrogateescape").split("\0")
                             if name}
-                pre_turn.update(name for name in untracked if name)
+                pre_turn.update(untracked)
                 subprocess.run(
                     ["git", "add", "-A", "--", ".", *exclusions],
                     cwd=self.workspace,
@@ -403,6 +408,7 @@ class CheckpointManager:
                     tree_sha=tree_sha,
                     index_snapshot=index_snapshot,
                     pre_turn_files=pre_turn,
+                    pre_turn_untracked=untracked.difference(secrets),
                     complete=True,
                 )
             finally:
@@ -592,8 +598,57 @@ class CheckpointManager:
             text=True, stderr=subprocess.DEVNULL).strip()
         return Path(os.path.abspath(os.path.join(self.workspace, path)))
 
+    def _git_review_diff(self, cp: Checkpoint, *options: str) -> str:
+        assert cp.commit_sha is not None
+        env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
+        cmd = ["git", "diff", *options, cp.commit_sha]
+        if not cp.pre_turn_untracked:
+            return subprocess.check_output(
+                cmd, cwd=self.workspace, env=env, text=True, stderr=subprocess.DEVNULL,
+            )
+
+        # Start with the live staging state. Add only checkpoint blobs whose
+        # files Git would otherwise treat as missing from the worktree.
+        with tempfile.TemporaryDirectory(prefix="one-review-") as temp:
+            index = self._index_path()
+            review_index = Path(temp) / "index"
+            if index.exists():
+                shutil.copyfile(index, review_index)
+            env["GIT_INDEX_FILE"] = str(review_index)
+            cached = subprocess.check_output(
+                ["git", "ls-files", "--cached", "-z"], cwd=self.workspace, env=env,
+                stderr=subprocess.DEVNULL,
+            )
+            tracked = {PurePosixPath(name.decode(errors="surrogateescape"))
+                       for name in cached.split(b"\0") if name}
+            tracked_dirs = {parent for path in tracked for parent in path.parents}
+            tree = subprocess.check_output(
+                ["git", "ls-tree", "-r", "-z", cp.commit_sha], cwd=self.workspace,
+                stderr=subprocess.DEVNULL,
+            )
+            entries = []
+            for entry in tree.split(b"\0"):
+                metadata, _, path_bytes = entry.partition(b"\t")
+                name = path_bytes.decode(errors="surrogateescape")
+                if b" blob " not in metadata or name not in cp.pre_turn_untracked:
+                    continue
+                path = PurePosixPath(name)
+                # --index-info replaces conflicting entries by default.
+                if path in tracked or path in tracked_dirs or any(parent in tracked for parent in path.parents):
+                    continue
+                entries.append(entry + b"\0")
+            if entries:
+                subprocess.run(
+                    ["git", "-c", "core.splitIndex=false", "update-index", "-z", "--index-info"],
+                    input=b"".join(entries),
+                    cwd=self.workspace, env=env, check=True, stderr=subprocess.DEVNULL,
+                )
+            return subprocess.check_output(
+                cmd, cwd=self.workspace, env=env, text=True, stderr=subprocess.DEVNULL,
+            )
+
     def get_diff(self, checkpoint_id: int | None = None) -> str:
-        """Show unified diff between workspace and given checkpoint (default: latest)."""
+        """Show the checkpoint diff and new untracked names."""
         if not self.checkpoints:
             return "no checkpoints recorded for this session"
 
@@ -603,12 +658,21 @@ class CheckpointManager:
 
         if self.is_git and cp.commit_sha:
             try:
-                diff = subprocess.check_output(
-                    ["git", "diff", cp.commit_sha],
+                diff = self._git_review_diff(cp)
+                untracked = subprocess.check_output(
+                    ["git", "ls-files", "--others", "--exclude-standard", "-z"],
                     cwd=self.workspace,
-                    text=True,
                     stderr=subprocess.DEVNULL,
                 )
+                new_files = set(untracked.decode(errors="surrogateescape").split("\0")) - cp.pre_turn_files - {""}
+                if new_files:
+                    visible = [repr(name) for name in sorted(new_files) if not _secret_name(name)]
+                    hidden = len(new_files) - len(visible)
+                    lines = ["New untracked files:", *(f"  {name}" for name in visible)]
+                    if hidden:
+                        label = "filename" if hidden == 1 else "filenames"
+                        lines.append(f"  {hidden} sensitive {label} hidden")
+                    diff = "\n".join(filter(None, (diff.rstrip("\n"), "\n".join(lines))))
                 return diff or "workspace clean - no changes since checkpoint"
             except Exception as exc:
                 return f"diff failed: {exc}"
@@ -623,12 +687,7 @@ class CheckpointManager:
         if not cp or not self.is_git or not cp.commit_sha:
             return ""
         try:
-            return subprocess.check_output(
-                ["git", "diff", "--stat", cp.commit_sha],
-                cwd=self.workspace,
-                text=True,
-                stderr=subprocess.DEVNULL,
-            ).strip()
+            return self._git_review_diff(cp, "--stat").strip()
         except Exception:
             return ""
 

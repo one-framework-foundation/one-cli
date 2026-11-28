@@ -33,7 +33,10 @@ protocol through the same stream would make a stray `print` corrupt a binding
 call. The descriptor is inherited by number and the number is handed over in the
 environment: `pass_fds` keeps an fd open where it is, and dup2'ing it to a fixed
 3 in a `preexec_fn` does not survive, because the fd-closing pass runs after
-preexec and closes everything not named in `pass_fds`.
+preexec and closes everything not named in `pass_fds`. Windows has no
+`pass_fds`, so there the parent duplicates the socket into the started child
+with `socket.share(pid)` and writes the result to the program's stdin, which
+`socket.fromshare` reads back before the program runs.
 
 **Confined when file rules are on.** The bindings are gated, but the program
 itself is ordinary Python: `open()` and `os.system` do not ask anyone. With no
@@ -53,7 +56,6 @@ from __future__ import annotations
 
 import json
 import os
-import signal
 import socket
 import subprocess
 import sys
@@ -61,6 +63,7 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 
+from onecli import proctree
 from onecli.sandbox import shell as tool_sandbox
 
 DEFAULT_TIMEOUT = 120
@@ -69,7 +72,7 @@ DEFAULT_TIMEOUT = 120
 OUTPUT_CAP = 32 * 1024 * 1024
 # The bindings a program may call. Anything else in the registry is reachable
 # through `one.call(name, **kwargs)`; these are the ones that get a short name.
-BINDINGS = ("read", "write", "edit", "ls", "glob", "grep", "bash",
+BINDINGS = ("read", "write", "edit", "ls", "glob", "grep", "bash", "powershell",
             "web_search", "web_fetch")
 
 RUNTIME = '''\
@@ -80,7 +83,10 @@ import json
 import socket
 import sys
 
-_sock = socket.socket(fileno=int(__import__("os").environ["ONE_BINDING_FD"]))
+if __import__("os").environ.get("ONE_BINDING_FD") == "stdin":
+    _sock = socket.fromshare(sys.stdin.buffer.read())
+else:
+    _sock = socket.socket(fileno=int(__import__("os").environ["ONE_BINDING_FD"]))
 _io = _sock.makefile("rw", buffering=1, encoding="utf-8", newline="\\n")
 
 
@@ -162,7 +168,8 @@ def execute(source: str, workspace: str, call_tool, timeout: int = DEFAULT_TIMEO
             fh.write("import one\n" + source)
         out_path = os.path.join(tmp, "out.txt")
         out_file = open(out_path, "wb")
-        fd = str(child.fileno())
+        shared = sys.platform == "win32"
+        fd = "stdin" if shared else str(child.fileno())
         if contained:
             argv = _confined(tmp, fd, timeout, python)
             cwd, env = "/", {}
@@ -170,18 +177,28 @@ def execute(source: str, workspace: str, call_tool, timeout: int = DEFAULT_TIMEO
             argv = [python or sys.executable, "-u", prog]
             cwd, env = workspace, {**os.environ, "PYTHONPATH": tmp,
                                    "ONE_BINDING_FD": fd}
+        proc = None
         try:
             proc = subprocess.Popen(
                 argv,
                 cwd=cwd,
                 stdout=out_file,
                 stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-                pass_fds=(child.fileno(),),
-                start_new_session=True,
+                stdin=subprocess.PIPE if shared else subprocess.DEVNULL,
+                pass_fds=() if shared else (child.fileno(),),
+                **proctree.group_kwargs(),
                 env=env,
             )
-        except OSError as exc:
+            if sys.platform == "win32":
+                assert proc.stdin is not None
+                proc.stdin.write(child.share(proc.pid))
+                proc.stdin.close()
+        except Exception as exc:
+            # Not only OSError: Popen raises AssertionError for an unsupported
+            # argument, and an open out_file then locks tmp on Windows.
+            if proc is not None:
+                _kill(proc)
+                proc.wait(timeout=5)
             out_file.close()
             parent.close()
             child.close()
@@ -308,7 +325,7 @@ def _write(parent: socket.socket, payload: dict) -> None:
 
 def _kill(proc) -> None:
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
+        proctree.kill_group(proc.pid)
     except (ProcessLookupError, PermissionError, OSError):
         proc.kill()
 

@@ -21,8 +21,10 @@ def test_shell_output_and_exit():
 
 def test_timeout_kills_grandchild(tmp_path):
     pidfile = tmp_path/'child.pid'
-    code = 'import os,time; open('+repr(str(pidfile))+',"w").write(str(os.getpid())); time.sleep(30)'
-    cmd = shlex.quote(sys.executable)+' -c '+shlex.quote(code)+' & wait'
+    # Forward slashes and no double quotes: a backslashed Windows path broke
+    # the -c source on its way through Git Bash.
+    code = f"import os,time; open({pidfile.as_posix()!r},'w').write(str(os.getpid())); time.sleep(30)"
+    cmd = shlex.quote(Path(sys.executable).as_posix())+' -c '+shlex.quote(code)+' & wait'
     started=time.monotonic()
     assert 'timed out' in bash(str(tmp_path), cmd, timeout=1)
     assert time.monotonic()-started < 4

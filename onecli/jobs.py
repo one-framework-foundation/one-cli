@@ -35,13 +35,12 @@ from __future__ import annotations
 
 import json
 import os
-import signal
 import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from onecli import secureio
+from onecli import proctree, secureio, shells
 
 JOB_DIR = Path.home() / ".one-cli" / "jobs"
 # How long a cancelled job gets to die politely before it is killed.
@@ -147,6 +146,8 @@ class JobStore:
     # -- lifecycle ---------------------------------------------------------
 
     def start(self, command: str, workspace: str) -> Job:
+        # Before the log exists: a host with no usable shell leaves nothing behind.
+        argv = shells.job_argv(command)
         # Private like sessions and spills: a log holds whatever the command printed.
         with secureio.directory(self.root, create=True, private=True) as root_fd:
             while True:
@@ -154,15 +155,16 @@ class JobStore:
                 job_id = f"j{self._next}"
                 log = self.root / f"{job_id}.log"
                 try:
-                    fd = os.open(log.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL
-                                 | os.O_NOFOLLOW, 0o600, dir_fd=root_fd)
+                    fd = secureio.open_in(root_fd, log.name,
+                                          os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600,
+                                          private=True)
                     break
                 except FileExistsError:
                     continue  # Retained output reserves this ID, including after restore.
         handle = os.fdopen(fd, "wb")
         try:
             proc = subprocess.Popen(
-                ["bash", "-lc", command],
+                argv,
                 cwd=workspace,
                 stdout=handle,
                 stderr=subprocess.STDOUT,
@@ -170,10 +172,11 @@ class JobStore:
                 # Its own process group, so cancelling a job kills the pipeline
                 # it started and not only the shell that wrapped it. A `make -j`
                 # cancelled without this leaves its children compiling.
-                start_new_session=True,
+                **proctree.group_kwargs(),
             )
         finally:
             handle.close()
+        proctree.adopt(proc.pid)
         job = Job(id=job_id, command=command, log=log,
                   started=time.time(), proc=proc, pgid=proc.pid)
         self.jobs[job_id] = job
@@ -305,7 +308,8 @@ class JobStore:
                 f"{'' if not job.running else ' (still running)'}\n")
         note = f"\n(output truncated at {OUTPUT_CAP} byte scan cap)" if capped else ""
         if window:
-            body = window.decode("utf-8", "replace").rstrip("\r\n")
+            # PowerShell jobs (Windows) write CRLF; page plain lines.
+            body = window.decode("utf-8", "replace").replace("\r\n", "\n").rstrip("\n")
         elif capped:
             body = f"(line {start + 1} alone exceeds the scan cap)"
         elif start:
@@ -350,6 +354,7 @@ def _stop(job: Job) -> None:
     if job.proc is None or job.pgid is None:
         return
     stop_process(job.proc, job.pgid)
+    proctree.release(job.pgid)
     job.pgid = None
 
 
@@ -357,7 +362,7 @@ def stop_process(proc: subprocess.Popen, pgid: int) -> None:
     """TERM, grace, KILL the entire session group, then reap its leader."""
     started = time.monotonic()
     try:
-        os.killpg(pgid, signal.SIGTERM)
+        proctree.kill_group(pgid, force=False)
     except ProcessLookupError:
         pass
     try:
@@ -365,14 +370,10 @@ def stop_process(proc: subprocess.Popen, pgid: int) -> None:
     except subprocess.TimeoutExpired:
         pass
     # An exited leader says nothing about children ignoring TERM.
-    try:
-        os.killpg(pgid, 0)
-    except ProcessLookupError:
-        pass
-    else:
+    if proctree.group_alive(pgid):
         time.sleep(max(0.0, GRACE - (time.monotonic() - started)))
         try:
-            os.killpg(pgid, signal.SIGKILL)
+            proctree.kill_group(pgid)
         except ProcessLookupError:
             pass
     try:
@@ -395,7 +396,7 @@ def job_start(workspace: str, command: str, jobs: JobStore | None = None) -> str
         return "error: command is empty"
     try:
         job = jobs.start(command, workspace)
-    except OSError as exc:
+    except (OSError, shells.ShellUnavailable) as exc:
         return f"error: could not start job: {exc}"
     return (f"job {job.id} started: {command}\n"
             f"It runs in the background. You will be told when it finishes; "

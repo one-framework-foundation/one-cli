@@ -15,11 +15,23 @@ export ONE_OPENCODE_SDK_DIR="$HOME/.local/share/one-opencode-sdk"
 one -m opencode/PROVIDER/MODEL "your task"
 ```
 
+When `ONE_OPENCODE_SDK_DIR` is unset, one-cli uses
+`$XDG_DATA_HOME/one-opencode-sdk` (default `~/.local/share/one-opencode-sdk`)
+if the SDK is installed there.
+
 Use OpenCode's own account login and configuration before selecting its models.
+The SDK host's default database is in memory, so one-cli points it at
+OpenCode's own database, `$XDG_DATA_HOME/opencode/opencode.db`, when that file
+exists: logins stored by the OpenCode CLI (an OpenCode Go subscription, a
+console account) are then available without one-cli reading them. Set
+`ONE_OPENCODE_DATABASE` to another path, or to an empty value for an
+in-memory database.
 This transport does not implement login, copy tokens, or replace credential
 refresh. The assembled OpenCode SDK host loads its own configuration, catalog,
 provider plugins and credentials, including supported OAuth accounts. Run from
 the same directory and environment as OpenCode to use the same configuration.
+Bun starts the host with `--no-env-file`, so a `.env` in the workspace never
+reaches it; set variables in the environment that runs one-cli instead.
 Calling a model can incur that account's normal charges. Installation and
 selection do not grant permission to spend or log in on another person's behalf.
 

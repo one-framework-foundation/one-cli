@@ -76,6 +76,19 @@ def test_help_lists_every_command():
         assert "/" + cmd.name in out, f"{cmd.name} is unreachable from /help"
 
 
+def test_a_long_usage_never_runs_into_its_summary():
+    """`/task [spawn|advance|done] [name/id]` is wider than the column and was
+    printed as `[name/id]spawn detached ...`."""
+    import re
+    out = re.sub(r"\x1b\[[0-9;]*m", "", _say("/help", _repl()))
+    for cmd in cmdlib.ORDER:
+        if not cmd.usage:
+            continue
+        left = "/" + cmd.name + " " + cmd.usage
+        line = next(row for row in out.splitlines() if row.strip().startswith(left))
+        assert line.strip()[len(left)] == " ", line
+
+
 # --- state each command reads ---------------------------------------------
 
 

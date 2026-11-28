@@ -20,7 +20,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from onecli import tui, glyph, offload_policy, render, secureio
+from onecli import proctree, tui, glyph, offload_policy, render, secureio
 
 TASK_DIR = Path.home() / ".one-cli" / "tasks"
 SUPPORTED_RUNNERS = ("one", "claude", "codex", "agy")
@@ -476,7 +476,7 @@ class TaskManager:
                     stdin=stdin_fh,
                     cwd=actual_workspace if cmd is not None else str(Path(__file__).resolve().parent.parent),
                     env=env,
-                    start_new_session=True,
+                    **proctree.group_kwargs(),
                 )
             except OSError as exc:
                 task.fail(f"Could not start {actual_runner}: {exc}")

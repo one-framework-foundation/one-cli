@@ -1,9 +1,11 @@
+import pytest
 import math
 from types import SimpleNamespace
 from onecli.motion_theme import MotionTheme, THEMES
 from onecli.terminal import Surface
 
 
+@pytest.mark.curses_ui
 def test_local_theme_command_never_submits_to_model():
     ui = Surface()
     for ch in '/theme equalizer':
@@ -101,6 +103,7 @@ def test_rapid_theme_switch_preserves_visible_frame():
     assert m.frame(48, 9) == before
 
 
+@pytest.mark.curses_ui
 def test_short_terminal_status_tracks_wire_and_typing():
     class Screen:
         def __init__(self): self.rows = {}

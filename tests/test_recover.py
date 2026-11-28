@@ -283,6 +283,70 @@ def test_one_recover_is_a_cli_verb(repo, capsys, monkeypatch):
     assert json.loads(capsys.readouterr().out)['findings'] == []
 
 
+@pytest.mark.parametrize('split_index', [False, True])
+def test_one_recover_checkout_preserves_dirty_files_and_staging(repo, tmp_path, capsys, monkeypatch, split_index):
+    from onecli import cli
+
+    (repo / 'deleted.txt').write_bytes(b'to be deleted\n')
+    (repo / '.gitignore').write_text('ignored.txt\n')
+    _g(repo, 'add', 'deleted.txt', '.gitignore')
+    _g(repo, 'commit', '-qm', 'more files')
+    (repo / 'a.txt').write_bytes(b'staged\n')
+    _g(repo, 'add', 'a.txt')
+    (repo / 'a.txt').write_bytes(b'unstaged\n')
+    (repo / 'deleted.txt').unlink()
+    (repo / 'new.bin').write_bytes(b'\x00\xffnew\n')
+    (repo / 'intent.txt').write_bytes(b'intent to add\n')
+    _g(repo, 'add', '-N', 'intent.txt')
+    if split_index:
+        _g(repo, 'update-index', '--split-index')
+    original_index = (repo / '.git' / 'index').read_bytes()
+    (repo / '.env').write_bytes(b'synthetic excluded fixture\n')
+    (repo / 'ignored.txt').write_bytes(b'excluded by gitignore\n')
+    destination = tmp_path / 'recovered'
+    monkeypatch.setattr(cli, 'build_parser', lambda: pytest.fail('reached the prompt parser'))
+
+    assert cli.main(['recover', 'checkout', str(repo), str(destination)]) == 0
+    assert json.loads(capsys.readouterr().out)['state'] == 'prepared'
+    assert (repo / '.git' / 'index').read_bytes() == original_index
+    for checkout in (repo, destination):
+        assert (checkout / 'a.txt').read_bytes() == b'unstaged\n'
+        assert (checkout / 'new.bin').read_bytes() == b'\x00\xffnew\n'
+        assert not (checkout / 'deleted.txt').exists()
+        assert recover.value(checkout, 'show', ':a.txt') == 'staged'
+        assert recover.git(checkout, 'status', '--porcelain', '-z', '--',
+                           'a.txt', 'deleted.txt', 'intent.txt', 'new.bin').stdout == (
+                               b'MM a.txt\x00 D deleted.txt\x00 A intent.txt\x00?? new.bin\x00')
+    assert recover.revision(repo, 'HEAD') == recover.revision(destination, 'HEAD')
+    assert (repo / '.env').exists()
+    assert not (destination / '.env').exists()
+    assert not (destination / 'ignored.txt').exists()
+    assert not recover.value(repo, 'stash', 'list')
+
+
+def test_recover_checkout_refuses_destinations_in_use(repo, tmp_path):
+    with pytest.raises(ValueError, match='must be outside'):
+        recover.checkout(repo, repo / 'nested')
+    with pytest.raises(ValueError, match='must not exist'):
+        recover.checkout(repo, tmp_path)
+
+
+def test_recover_checkout_keeps_file_created_during_setup(repo, tmp_path, monkeypatch):
+    destination = tmp_path / 'recovered'
+    original_git = recover.git
+
+    def git(path, *args, **options):
+        result = original_git(path, *args, **options)
+        if args[:2] == ('worktree', 'add'):
+            (destination / 'a.txt').write_bytes(b'concurrent edit\n')
+        return result
+
+    monkeypatch.setattr(recover, 'git', git)
+    with pytest.raises(ValueError, match='recovery incomplete'):
+        recover.checkout(repo, destination)
+    assert (destination / 'a.txt').read_bytes() == b'concurrent edit\n'
+
+
 def test_one_recover_with_another_word_stays_a_prompt(monkeypatch):
     from onecli import cli
     seen = []

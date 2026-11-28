@@ -35,9 +35,10 @@ def test_detached_prompt_has_policy(tmp_path, monkeypatch):
 
 def test_detached_policy_allows_bounded_nested_workers():
     from onecli import offload_policy
-    assert 'Delegate bounded subtasks' in offload_policy.INSTRUCTIONS
-    assert 'do not add further worker' in offload_policy.INSTRUCTIONS
-    assert 'Do not silently switch providers' in offload_policy.INSTRUCTIONS
+    assert 'Subagents are allowed by default' in offload_policy.INSTRUCTIONS
+    assert 'delegate bounded subtasks' in offload_policy.INSTRUCTIONS
+    assert 'Workers inherit the current model, provider and runner' in offload_policy.INSTRUCTIONS
+    assert 'never silently switch providers' in offload_policy.INSTRUCTIONS
     assert 'Do not silently switch providers or launch nested workers' not in offload_policy.INSTRUCTIONS
 
 def test_cli_child_disables_implicit_fallback():

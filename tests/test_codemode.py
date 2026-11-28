@@ -15,6 +15,7 @@ from onecli import tools as toolkit
 from onecli.agent import Agent
 from onecli.guard import ReadOnlyGuard
 from onecli.providers.base import ProviderError, ToolCall, Turn
+import pytest
 
 
 class ScriptedProvider:
@@ -162,6 +163,7 @@ class _NoWrites:
         return Verdict.allow()
 
 
+@pytest.mark.posix_bash
 def test_a_guard_still_decides_every_binding_inside_a_program(tmp_path):
     """The failure this whole design exists to prevent: writing through a
     program in a run whose guard refuses writes."""
@@ -202,6 +204,7 @@ def test_inner_calls_are_visible_to_an_embedding_host(tmp_path):
     assert "ls" in started, started
 
 
+@pytest.mark.posix_bash
 def test_a_host_can_deny_an_inner_call_through_on_event(tmp_path):
     def decide(kind, data):
         if kind == "tool_start" and data["call"].name == "bash":

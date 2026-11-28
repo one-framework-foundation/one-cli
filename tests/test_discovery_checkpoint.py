@@ -7,8 +7,10 @@ projects and never a choice.
 
 from __future__ import annotations
 
+import pytest
+
 from onecli import loopguard as loops
-from onecli.agent import Agent
+from onecli.agent import Agent, DONE_CHECK_RETRIES
 from onecli.providers.base import ProviderError, ToolCall, Turn
 
 
@@ -81,6 +83,34 @@ def test_commit_returns_tools_and_resets_the_allowance(tmp_path):
     assert [d.get("decision") for k, d in seen if k == "discovery_checkpoint"] == [None, "commit"]
 
 
+def test_checkpoint_answer_runs_the_done_check_and_can_repair(tmp_path):
+    provider = ScriptedProvider(_discovery(1) + [
+        Turn(text="The review was completed."),
+        Turn(text="COMMIT: write the missing review receipt", tool_calls=[
+            ToolCall(id="receipt", name="write", arguments={
+                "path": "review.txt", "content": "reviewed"})]),
+        Turn(text="The review receipt is verified."),
+    ])
+    seen, on_event = _events()
+    result = Agent(provider, str(tmp_path), max_steps=8, on_event=on_event,
+                   loop_guard=loops.LoopGuard(discovery_limit=1),
+                   done_check="test -s review.txt").run("Write the review receipt")
+    assert result.stopped == "answered" and result.text == "The review receipt is verified."
+    assert result.tool_calls == 2 and len(provider.seen) == 4
+    assert (tmp_path / "review.txt").read_text() == "reviewed"
+    assert sum(k == "done_check_failed" for k, _ in seen) == 1
+
+
+def test_checkpoint_answer_cannot_claim_completion_when_done_check_keeps_failing(tmp_path):
+    provider = ScriptedProvider(_discovery(1) +
+                               [Turn(text="Completed.")] * (DONE_CHECK_RETRIES + 1))
+    result = Agent(provider, str(tmp_path), max_steps=8,
+                   loop_guard=loops.LoopGuard(discovery_limit=1),
+                   done_check="test -s missing-receipt.txt").run("Write the review receipt")
+    assert result.stopped == "unverified"
+    assert result.tool_calls == 1 and len(provider.seen) == DONE_CHECK_RETRIES + 2
+
+
 def test_reading_calls_on_the_checkpoint_are_never_run_and_end_the_run(tmp_path):
     # Reading is not a decision: a checkpoint answered with more reading is
     # refused, twice, and the run stops.
@@ -102,3 +132,44 @@ def test_progress_tools_reset_and_zero_disables(tmp_path):
     assert loops.discovery_round(guard, [("grep", {}, ""), ("read", {}, "")])
     off = loops.LoopGuard(discovery_limit=0)
     assert not any(loops.discovery_round(off, [("grep", {}, "")]) for _ in range(50))
+
+
+@pytest.mark.parametrize("finish_reason", ["length", "max_tokens"])
+@pytest.mark.parametrize("prefix", ["Let me think about the repair: ", "COMMIT: "])
+@pytest.mark.parametrize("final", [False, True])
+def test_checkpoint_cutoff_uses_existing_recovery_before_accepting_text(
+        tmp_path, monkeypatch, finish_reason, prefix, final):
+    original = loops.checkpoint_prompt
+    monkeypatch.setattr(loops, "checkpoint_prompt", lambda *a, **kw:
+                        (original(*a, **kw)[0], final))
+    partial = prefix + "unfinished analysis"
+    provider = ScriptedProvider(_discovery(loops.DISCOVERY_LIMIT) + [
+        Turn(text=partial, finish_reason=finish_reason), Turn(text=QUESTION)])
+    seen, on_event = _events()
+    result = Agent(provider, str(tmp_path), max_steps=40, on_event=on_event).run("repair the page")
+    assert result.stopped == "answered"
+    assert result.text == QUESTION
+    assert any(k == "cutoff_retry" for k, _ in seen)
+    assert not any(k == "assistant_text" and d["text"] == partial for k, d in seen)
+    assert partial in str(result.messages), "retain rejected output for recovery, not delivery"
+
+
+def test_checkpoint_repeated_cutoff_stops_on_existing_retry_bound(tmp_path):
+    provider = ScriptedProvider(_discovery(loops.DISCOVERY_LIMIT) + [
+        Turn(text="unfinished analysis", finish_reason="length") for _ in range(3)])
+    result = Agent(provider, str(tmp_path), max_steps=40).run("repair the page")
+    assert result.stopped == "truncated"
+    assert "after 2 retries" in result.error
+
+
+def test_checkpoint_cutoff_can_recover_into_a_small_real_write(tmp_path):
+    provider = ScriptedProvider(_discovery(loops.DISCOVERY_LIMIT) + [
+        Turn(text="Let me think about the repair", finish_reason="length"),
+        Turn(text="COMMIT: repair the existing page", tool_calls=[
+            ToolCall(id="repair", name="write", arguments={
+                "path": "page.html", "content": "<html>repaired</html>"})]),
+        Turn(text="Repaired the page.")])
+    result = Agent(provider, str(tmp_path), max_steps=40).run("repair the page")
+    assert result.stopped == "answered"
+    assert result.text == "Repaired the page."
+    assert (tmp_path / "page.html").read_text() == "<html>repaired</html>"

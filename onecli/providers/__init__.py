@@ -36,6 +36,10 @@ def build(backend: Backend, timeout: float = 600.0, *, effort="auto", task_class
     provider = wire(backend.base_url, backend.model, backend.api_key, timeout,
                     extra_body=_wire_extra(extra), extra_headers=backend.headers)
     provider.effort_decision = decision
+    provider.chat_only = not backend.tools
+    provider.prefill_timeout_s = backend.prefill_timeout_s
+    if backend.prefill_timeout_s is not None:
+        provider.timeout = max(provider.timeout, backend.prefill_timeout_s)
     return provider
 
 

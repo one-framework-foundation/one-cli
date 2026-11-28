@@ -179,7 +179,7 @@ def test_a_committed_shell_action_is_not_cut_short(tmp_path, monkeypatch):
     # Act mode after a commit: draw, convert, save, verify - all bash, no
     # write. The commit window counts searching, not the committed action.
     _fake_tools(monkeypatch)
-    actions = [f"echo step {i}" for i in range(6)]
+    actions = [f"echo step {i} > step-{i}.txt" for i in range(6)]
 
     class Actor(StubbornModel):
         def chat(self, messages, tools=None, temperature=0.0, max_tokens=4096):
@@ -199,3 +199,5 @@ def test_a_committed_shell_action_is_not_cut_short(tmp_path, monkeypatch):
     result = Agent(model, str(tmp_path), max_steps=60).run(REQUEST)
     assert result.stopped == "answered" and result.text == "saved and verified"
     assert not any("Tools stay withheld" in s for s in model.seen)
+    assert [(tmp_path / f"step-{i}.txt").read_text().strip()
+            for i in range(6)] == [f"step {i}" for i in range(6)]

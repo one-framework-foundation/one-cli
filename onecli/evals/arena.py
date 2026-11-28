@@ -32,7 +32,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from .. import config, context, harnesses, providers
+from .. import config, context, harnesses, providers, secureio
 from . import arena_parity, bench, scenarios
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -205,7 +205,10 @@ def run_cell(harness: harnesses.Harness, backend: config.Backend, task: bench.Ta
     workspace = cell_root / "ws"
     cfg_dir = cell_root / "cfg"
     workspace.mkdir(parents=True)
-    cfg_dir.mkdir(parents=True, mode=0o700)
+    # Owner-only on Windows too: mkdir(mode=0o700) there leaves SYSTEM and
+    # Administrators in the ACL.
+    with secureio.directory(cfg_dir, create=True, private=True):
+        pass
     try:
         task.setup(workspace)
         before = snapshot(workspace)

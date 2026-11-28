@@ -8,6 +8,7 @@ const VERSION = '2.0.32';
 const root = process.env.ONE_OPENCODE_SDK_DIR;
 const load = (pkg, file) => import(pathToFileURL(path.join(root, 'node_modules', pkg, 'dist', file)).href);
 let failure = 'sdk_unavailable';
+let httpStatus;
 try {
   if (!root) throw new Error();
   for (const pkg of ['sdk', 'core', 'ai']) {
@@ -49,6 +50,9 @@ try {
     return {role:message.role,content};
   });
   if (input.max_tokens !== null && (!Number.isInteger(input.max_tokens) || input.max_tokens <= 0)) throw new Error();
+  // The request is valid from here on: a failure to start the OpenCode host
+  // (filesystem, database, config) is the SDK being unavailable, not the request.
+  failure = 'sdk_unavailable';
   const layer = Layer.effect(Generate.Service, Effect.gen(function* () {
     const resolver = yield* ModelResolver.Service;
     const models = yield* Model.Service;
@@ -77,7 +81,12 @@ try {
         toolChoice: input.tools?.length ? 'auto' : 'none',
         generation:{maxTokens:input.max_tokens ?? undefined,temperature:input.temperature ?? undefined},
         http:{headers:{'x-opencode-session':input.session_id}},
-      }));
+      })).pipe(Effect.tapError(error => Effect.sync(() => {
+        if (error._tag === 'AI.Error') {
+          const status = error.reason?.http?.status;
+          if (Number.isInteger(status) && status >= 400 && status <= 599) httpStatus = status;
+        }
+      })));
       return JSON.stringify({version:1,text:response.text,thinking:response.reasoning,
         message:response.message,tool_calls:response.toolCalls,usage:response.usage ?? {},
         finish_reason:response.finishReason.normalized === 'tool-calls' ? 'tool_calls' : response.finishReason.normalized});
@@ -85,6 +94,7 @@ try {
   }));
   const result = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
     const host = yield* OpenCode.create({
+      ...(process.env.ONE_OPENCODE_DATABASE ? {database:{path:process.env.ONE_OPENCODE_DATABASE}} : {}),
       config:{directory:process.cwd(),content:process.env.OPENCODE_CONFIG_CONTENT,
         project:process.env.OPENCODE_CONFIG_PROJECT_DISABLE !== '1',
         claude:process.env.OPENCODE_DISABLE_CLAUDE_CODE !== '1'},
@@ -96,6 +106,6 @@ try {
   process.stdout.write(result.text + '\n');
 } catch {
   // Never expose upstream error bodies, headers, config values or SDK stacks.
-  process.stdout.write(JSON.stringify({version:1,error:failure}) + '\n');
+  process.stdout.write(JSON.stringify({version:1,error:failure,http_status:httpStatus}) + '\n');
   process.exitCode = 1;
 }

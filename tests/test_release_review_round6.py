@@ -1,5 +1,6 @@
 """Regression tests for the sixth v0.1.1 release-review round."""
 import argparse
+import sys
 import time
 import types
 
@@ -14,6 +15,8 @@ from onecli.tasks import TaskManager, build_runner_cmd, session_options
 
 # OSC 52 writes the clipboard, CSI 2J clears the screen.
 EVIL = "echo hi \x1b]52;c;ZXZpbA==\x07\x1b[2J"
+# Jobs run PowerShell on Windows, where `;` ends a command unless quoted.
+EVIL_JOB = "echo hi '\x1b]52;c;ZXZpbA==\x07\x1b[2J'" if sys.platform == "win32" else EVIL
 
 
 def _clean(text: str) -> bool:
@@ -68,7 +71,7 @@ def _settle(job, store, limit=10.0):
 
 def test_job_output_reaches_lines_past_the_scan_cap(tmp_path):
     store = joblib.JobStore("s", tmp_path)
-    job = store.start("true", str(tmp_path))
+    job = store.start("exit 0" if sys.platform == "win32" else "true", str(tmp_path))
     assert _settle(job, store)
     lines = 30000
     job.log.write_bytes(b"".join(b"line %06d %s\n" % (i, b"x" * 40) for i in range(1, lines + 1)))
@@ -112,6 +115,7 @@ class ScriptedProvider:
         return self.turns.pop(0)
 
 
+@pytest.mark.symlink
 def test_cli_resolves_a_symlinked_workspace(tmp_path, monkeypatch):
     (tmp_path / "real").mkdir()
     (tmp_path / "link").symlink_to(tmp_path / "real")
@@ -126,6 +130,7 @@ def test_cli_resolves_a_symlinked_workspace(tmp_path, monkeypatch):
     assert seen == [str((tmp_path / "real").resolve())]
 
 
+@pytest.mark.symlink
 def test_chat_resolves_a_symlinked_workspace(tmp_path):
     from onecli.chat import Chat
     (tmp_path / "real").mkdir()
@@ -136,6 +141,7 @@ def test_chat_resolves_a_symlinked_workspace(tmp_path):
     assert chat.workspace == str((tmp_path / "real").resolve())
 
 
+@pytest.mark.symlink
 def test_tools_work_in_a_symlinked_workspace(tmp_path):
     real = tmp_path / "real"
     real.mkdir()
@@ -161,6 +167,7 @@ def test_tools_work_in_a_symlinked_workspace(tmp_path):
     assert "a.txt" in glob and "b.txt" in glob
 
 
+@pytest.mark.symlink
 def test_a_search_root_the_walk_cannot_open_is_an_error(tmp_path):
     real = tmp_path / "real"
     real.mkdir()
@@ -220,7 +227,7 @@ def test_one_shot_exit_strips_terminal_control(monkeypatch, tmp_path, capsys):
 
 def test_ps_and_task_log_strip_terminal_control(tmp_path):
     store = joblib.JobStore("s", tmp_path)
-    job = store.start(EVIL, str(tmp_path))
+    job = store.start(EVIL_JOB, str(tmp_path))
     assert _settle(job, store)
     job.log.write_text(EVIL + "\n")
     task = types.SimpleNamespace(output=lambda: EVIL)

@@ -6,9 +6,10 @@ The full reference. New here? Start with the [README](../README.md), then read
 ## Platforms
 
 The core CLI targets Linux and macOS. Linux is the primary full-suite test
-platform; the wheel matrix also builds and smoke-tests on macOS. Linux is the
-validated release platform. Artifact CI checks Python 3.10/3.13. Native Windows is not currently validated;
-use a Linux environment such as WSL, with the same prerequisite checks.
+platform; the wheel matrix also builds and smoke-tests on macOS. Artifact CI
+checks Python 3.10 and 3.13. Native Windows is a preview with desktop terminal
+acceptance pending. Use WSL for the Linux path on Windows, or see the
+[native Windows preview instructions](../README.md#native-windows-preview).
 Local serving needs a usable llama-server or Docker installation; sandbox tools
 need Linux bubblewrap and prlimit. These optional capabilities are not bundled
 with the wheel. A passing CLI help check does not validate GPU serving.
@@ -40,6 +41,15 @@ and changes nothing. `one recover prepare REPO COMMIT DEST` applies one commit
 leaving the original checkout alone; it never merges. `one recover review`
 adds one tool-free advisory call on a free lane, sending only finding ids,
 kinds and actions.
+
+After stopping writers, use `one recover checkout REPO DEST` to copy a
+surviving checkout into a fresh detached worktree outside the source.
+It preserves staged and unstaged Git changes and eligible untracked files,
+leaving the source files, index and branch in place. It uses the local
+checkpoint rules for exclusions. Ignored and untracked secret-named files
+stay at the source. Submodule contents and repository-local file filters
+are outside its byte-for-byte recovery guarantee. A partial destination is
+retained for inspection if materialization fails.
 
 `one update` asks PyPI for the latest `one-core-cli` and, when it is newer,
 upgrades with the tool that installed this copy: `uv tool upgrade one-core-cli`,
@@ -195,7 +205,13 @@ and its `ONE_PROVIDER_SOURCE` file, else from the environment `one` runs in, so
 the key need not be on disk; otherwise the OpenAI wire reads `ONE_PROVIDER_KEY`,
 then `OPENAI_API_KEY`, and the Anthropic wire `ANTHROPIC_AUTH_TOKEN`, then
 `ANTHROPIC_API_KEY`, then `ONE_PROVIDER_KEY`. Extras: `ONE_PROVIDER_PARAMS`
-pins per-endpoint sampling as JSON, `ONE_PROVIDERS_DIR` adds more drop-in dirs.
+pins per-endpoint sampling as JSON, `ONE_PROVIDERS_DIR` adds more drop-in dirs (separated like PATH: `:` on POSIX, `;` on Windows).
+
+`ONE_PROVIDER_TOOLS=none` declares that the model cannot drive tools. A small
+model offered tool schemas tends to call one on any input, so such a backend is
+sent no tool schemas, no first-response gate and no progress prompt: `one -p`
+returns its single plain chat answer. `one --list --json` and the `-p --json`
+result carry `"tools": false` for it.
 
 Both wires are first class. Canonical history is OpenAI-shaped and converted at
 the Anthropic edge, which is what lets a session resume on a different backend
@@ -295,6 +311,20 @@ user settings file for `one-chat`). `UserPromptSubmit` fires on every question,
 confines code mode, and a broken hook configuration denies every tool call.
 `SessionStart` and `SessionEnd` fire only in `one` runs, not in a chat.
 
+A host that hands `one` an already assembled context (a `--system-file` it
+budgeted itself) sets `ONE_CLI_HOOK_CONTEXT=off`. `UserPromptSubmit` and
+`SessionStart` still run and can still refuse; their stdout is withheld from the
+prompt and the system message, with one advisory per hook naming the size it
+dropped. Tool-event and `Stop` hooks behave exactly as without it. A `one` older
+than the switch ignores the variable.
+
+The same host passes what it assembled for one turn - notes, recalled memory,
+pending work - with `--turn-context-file`, not inside the prompt. The model sees
+it framed ahead of the prompt, like hook context; on the next turn both frames
+are dropped from the earlier message, in the request and in the saved session,
+so a resumed session holds only what the user typed. Inlined into the prompt it
+was saved verbatim and re-sent on every later turn.
+
 ```
 scripts/one-chat                          a session on the first backend found
 scripts/one-chat -m kimi                  a session on one you name
@@ -333,6 +363,10 @@ line and cancels a streaming answer without ending the session; Ctrl-D or
 `read`, `write`, `edit`, `ls`, `glob`, `grep`, `bash`. Output is bounded, `edit`
 refuses an ambiguous match rather than guessing, and `--read-only` withholds
 `write`, `edit` and `bash` so a question cannot become a change.
+
+Use `--no-tools` to send a headless prompt without tool schemas, MCP or
+subagents. File mentions remain literal text. Pair it with `--no-project-context`
+for one-step rewrites and summaries based only on the supplied material.
 
 Every direct tool call, code-mode binding and child agent is checked against
 its effective tool surface, including tools the model was not offered.
@@ -715,8 +749,13 @@ is not the guard failing, it is one guard not being coverage.
 
 ## Bounds - context, budget, fallback
 
-`--max-steps` bounds how many times we call the model, not how big the call
-gets. Three flags bound the rest.
+`--max-steps` bounds the number of model calls. Use the options below to
+control context, spend, and turn duration.
+
+`--soft-turn-seconds` begins finalization at the next model-step boundary
+after the limit. A running model request or tool call can take the turn beyond
+that time. Use `--tool-deadline` to set a separate per-call ceiling for tools
+that accept a timeout.
 
 `--autocompact` (on by default) summarizes the oldest messages into one message
 when the history passes `--compact-at` (default 1.0, the whole window) of the
@@ -784,15 +823,18 @@ replied.
 
 ### A named model that is offline or fails
 
-`-m <name>` is an instruction, so a named model gets no implicit chain: auto and
-the drop-in's `ONE_PROVIDER_FALLBACK` are off for it, and `--fallback-model` /
-`ONE_CLI_FALLBACK` stay the explicit opt-in. `--list`, the `/model` picker and
+`-m <name>` uses the named provider and any backups it declares in
+`ONE_PROVIDER_FALLBACK`. An exact relay role can use those backups even if its
+relay cannot report a model at startup. `--fallback-model` or
+`ONE_CLI_FALLBACK` overrides the declaration, and automatic discovery for a
+named provider requires `--on-unavailable-model fallback`. `--list`, the `/model` picker and
 `-m` show each profile's live status (`online`, `offline`, `unknown`, or
 `unchecked` for a paid vendor, which is never dialled); the status comes from
 `onecli/presence.py`, which checks each endpoint through the vendored `dropins`
 reader.
 
-When the named profile is offline at start, or fails on its first rung (the
+When a declared backup cannot take over and the named profile is offline at
+start, or fails on its first rung (the
 reason is named: `offline`, `auth`, `not found`), one-cli prints the reason and
 the online alternatives - free lanes first, paid ones marked `[paid]` - and
 then follows one setting:

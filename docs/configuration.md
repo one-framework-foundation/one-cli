@@ -42,6 +42,7 @@ Every flag `one` accepts and every environment variable one-cli reads. The [manu
 | `--temperature` | Sampling temperature. Default: none is sent, so the provider's own default for the model applies. |
 | `--timeout` | Per-request timeout in seconds. |
 | `--read-only` | Withhold write, edit and bash from the model, and refuse them at call time if it names one anyway. |
+| `--no-tools` | Headless prompt only. Disable model tools, MCP startup and @path expansion. |
 | `--guard` | Program consulted before every tool call. Reads the call as JSON on stdin; exit 2 blocks it and stderr is the reason. Uses Claude Code PreToolUse payloads; only exit zero allows execution. Repeatable; the first block wins. |
 | `--guard-timeout` | Per-guard time limit. Default 10.0. A guard that overruns fails closed and is reported. |
 | `--ask`, `--no-ask` | Let the model ask you a question when it hits a fork it cannot resolve. Default on in interactive mode, off otherwise - a one-shot run has nobody to ask. |
@@ -69,7 +70,7 @@ Every flag `one` accepts and every environment variable one-cli reads. The [manu
 | `--request-budget-sandbox-grant` | Host-owned CodingGrant JSON for bounded offline tools; requires isolated budget mode. |
 | `--create-request-budget-ledger` | Explicitly initialize request budget storage for a new work item. |
 | `--fallback-model` | The chain a turn walks down when a backend is overloaded, rate-limited or unreachable. Comma separated and repeatable; `auto` (the default) ranks what discovery already found, `off` pins the run to one backend. A model declining the task is not a failure and never spends a rung. |
-| `--on-unavailable-model` | When the model named with -m is offline or fails: `ask` (default; a terminal offers online alternatives, otherwise as `error`), `error` (exit 2 with the alternatives), or `fallback` (switch to the first online alternative and say so). Host default: ONE_CLI_ON_UNAVAILABLE_MODEL. |
+| `--on-unavailable-model` | When the model named with -m is offline or fails: try the provider's declared backups when enabled. Otherwise `ask` (default; a terminal offers online alternatives, otherwise as `error`), `error` (exit 2 with the alternatives), or `fallback` (switch to the first online alternative and say so). Host default: ONE_CLI_ON_UNAVAILABLE_MODEL. |
 | `--fallback-allow-paid` | Let `--on-unavailable-model fallback` switch to a paid lane. Host default: ONE_CLI_FALLBACK_ALLOW_PAID=1. |
 | `--no-fallback` | Stay on one backend. What a benchmark wants: a cell that answers on a spare is measuring the wrong model. |
 | `--permission-mode` | How careful this run is. `default` runs every tool; `acceptEdits` is the same surface (one-cli never stops to ask); `plan` withholds every mutating tool and asks for a plan instead of edits; `bypassPermissions` skips the allow/deny lists but still runs --guard; `readOnly` is --read-only. |
@@ -90,6 +91,7 @@ Every flag `one` accepts and every environment variable one-cli reads. The [manu
 | `--no-hooks` | Run no hooks at all, whatever the settings files say. --guard is unaffected. |
 | `--system` | Replace the system prompt. |
 | `--system-file` | Replace the system prompt with the contents of a file. For a parent process with a large prompt to inject: an argv string is capped at 128KB by the kernel, a file is not. Refused alongside --system. |
+| `--turn-context-file` | Context for this prompt only, from a file: what a parent process assembled for the turn (notes, recalled memory, pending work). The model sees it framed ahead of the prompt; the saved session keeps it for this turn only, so a resumed session never re-sends it. Needs a one-shot prompt. |
 | `-r`, `--resume` | Continue a session. Bare -r resumes the newest. |
 | `--json` | Emit one JSON object on stdout instead of prose. |
 | `--stream` | Print the answer as it arrives. Default on when stdout is a terminal and neither --json nor --quiet is set. With --json, stream transport progress on stderr while keeping one final JSON object on stdout. |
@@ -113,6 +115,7 @@ Every flag `one` accepts and every environment variable one-cli reads. The [manu
 | `HF_TOKEN` | Hugging Face token sent when the serving catalog reads model metadata. |
 | `ONE_CLI_API_KEY` | API key for a backend given with `--base-url` on the command line. |
 | `ONE_CLI_LANE_HEALTH` | Lane health state file shared across processes (default `~/.config/one-cli/lane_health.json`). |
+| `ONE_CLI_RESTART_WAIT_S` | Seconds to wait for a self-hosted model server that stopped answering to come back before the turn fails (default 600, 0 disables). |
 | `ONE_DEFAULT_BACKEND` | Backend name to use when none is chosen with `-m`. |
 | `ONE_DEFAULT_MODEL` | Fallback for `ONE_DEFAULT_BACKEND` when that is unset. |
 | `ONE_MODELS_DIR` | Directory for GGUF model weights used by local serving; created if missing, and used instead of the default search locations. |
@@ -121,12 +124,17 @@ Every flag `one` accepts and every environment variable one-cli reads. The [manu
 
 | Variable | Meaning |
 |---|---|
+| `DISPLAY` | X11 display used by `xclip` for local clipboard copies. |
 | `EDITOR` | Editor for `/edit` in the chat; `VISUAL`, then `vi`, when unset. |
 | `ONE_CLI_CALLER` | Names the program that launched `one`, for session records; otherwise read from the parent process on Linux. |
 | `ONE_NO_MOUSE` | `1` turns off mouse support inside tmux. |
 | `ONE_PLAIN` | `1` turns off the full-screen terminal UI and prints plain lines. |
+| `SSH_CONNECTION` | Set by SSH. The terminal uses OSC 52 to copy to the SSH client's clipboard. |
+| `SSH_TTY` | SSH terminal marker used to select OSC 52 clipboard forwarding. |
 | `TMUX` | Set by tmux; read to route clipboard copies and mouse handling through it. |
+| `TMUX_PANE` | Set by tmux. Identifies the pane whose session environment is checked before a desktop clipboard copy. |
 | `VISUAL` | Editor for `/edit` when `EDITOR` is unset. |
+| `WAYLAND_DISPLAY` | Wayland display used by `wl-copy` for local clipboard copies. |
 
 ### Media
 
@@ -164,11 +172,13 @@ Every flag `one` accepts and every environment variable one-cli reads. The [manu
 | `ONE_INFER_BUDGET_DIR` | Where the scoped inference engine keeps its durable budget ledgers (default `~/.local/state/one-cli/infer-budget`). |
 | `ONE_INFER_CONFIG` | Scoped inference engine config (default `~/.config/one-cli/infer.json`); without it every inference call is refused. |
 | `ONE_INFER_LEDGER` | Scoped inference call ledger, one row per attempt (default `~/.local/state/one-cli/infer_calls.jsonl`). |
+| `ONE_PROGRESS_POLICY` | JSON progress cadence supplied by a parent process; explicit CLI progress flags take precedence. |
 
 ### Evaluation
 
 | Variable | Meaning |
 |---|---|
+| `GPU_ADMISSION_LOCK` | Host-wide lock file `one-modeleval` holds across the memory check and the model load, shared with any other loader on the host that takes it (default `/run/lock/one-gpu-admission.lock`). |
 | `KILO_BIN` | Path to the Kilo CLI, overriding the one found on PATH. |
 | `MIMOCODE_BIN` | Path to the MiMo Code CLI, overriding the `mimo` found on PATH. |
 | `ONE_CLI_ANALYSIS_DIR` | Where run analysis records go (default `~/.one-cli/analysis`). |
@@ -185,4 +195,4 @@ Every flag `one` accepts and every environment variable one-cli reads. The [manu
 
 ### Described in the other pages
 
-`BG_SIGNALS`, `COLORTERM`, `FORCE_COLOR`, `NO_COLOR`, `ONECLI_NO_UPDATE_CHECK`, `ONE_CLI_FALLBACK`, `ONE_CLI_FALLBACK_ALLOW_PAID`, `ONE_CLI_ON_UNAVAILABLE_MODEL`, `ONE_CLI_PLAIN`, `ONE_CLI_PRICING`, `ONE_CLI_THEME`, `ONE_JUDGE`, `ONE_LLAMACPP_HOSTS`, `ONE_MASKS_JSON`, `ONE_OPENCODE_SDK_DIR`, `ONE_PROVIDERS_DIR`, `ONE_REDUCED_MOTION`, `ONE_RELAY_CHAIN`, `ONE_RELAY_HOST`, `ONE_RELAY_HOST_TOKENS`, `ONE_RELAY_PORT`, `TERM`
+`BG_SIGNALS`, `COLORTERM`, `FORCE_COLOR`, `NO_COLOR`, `ONECLI_NO_UPDATE_CHECK`, `ONE_CLI_FALLBACK`, `ONE_CLI_FALLBACK_ALLOW_PAID`, `ONE_CLI_HOOK_CONTEXT`, `ONE_CLI_ON_UNAVAILABLE_MODEL`, `ONE_CLI_PLAIN`, `ONE_CLI_PRICING`, `ONE_CLI_THEME`, `ONE_JUDGE`, `ONE_LLAMACPP_HOSTS`, `ONE_MASKS_JSON`, `ONE_OPENCODE_DATABASE`, `ONE_OPENCODE_SDK_DIR`, `ONE_PROVIDERS_DIR`, `ONE_REDUCED_MOTION`, `ONE_RELAY_CHAIN`, `ONE_RELAY_HOST`, `ONE_RELAY_HOST_TOKENS`, `ONE_RELAY_PORT`, `PATH`, `TERM`, `XDG_DATA_HOME`

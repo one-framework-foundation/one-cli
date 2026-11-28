@@ -18,7 +18,7 @@ edits, searches and runs commands in your workspace.
 
 ## Get started
 
-Requires Python 3.10 or newer on Linux or macOS. On Windows, use WSL.
+Requires Python 3.10 or newer on Linux or macOS. Native Windows support is a preview in the Windows-port checkout; see below.
 
 ```sh
 python -m pip install one-core-cli
@@ -33,6 +33,36 @@ python3 -m venv .venv && . .venv/bin/activate
 python -m pip install .
 one
 ```
+
+### Native Windows preview
+
+From a native Windows preview checkout, in PowerShell:
+
+```powershell
+py -3.12 -m venv .venv
+.venv\Scripts\python.exe -m pip install .
+.venv\Scripts\one.exe --help
+.venv\Scripts\one.exe
+```
+
+These commands do not require activating a script or changing ExecutionPolicy.
+The preview is not a claim about the current PyPI release. Python 3.12 is the
+Windows test target. Windows PowerShell 5.1 is the minimum; PowerShell 7 is
+preferred when installed. The agent uses the `powershell` tool on Windows.
+The installer includes `windows-curses` for the existing full-screen renderer.
+Use Windows Terminal; native interactive keyboard, resize and clipboard
+acceptance still needs a desktop retest. For plain line input instead:
+
+```powershell
+$env:ONE_PLAIN = "1"
+.venv\Scripts\one.exe
+```
+
+Provider drop-ins belong in `%USERPROFILE%\.one-providers`. Sessions are saved
+under `%USERPROFILE%\.one-cli\sessions`. To add the optional relay, install
+with `.venv\Scripts\python.exe -m pip install ".[relay]"`.
+The bubblewrap sandbox, local serving stack and eval harnesses remain Linux-only.
+See the [support matrix](https://github.com/one-framework-foundation/one-cli/blob/main/docs/support-matrix.md) for release test coverage.
 
 On first run, `one` helps you choose a local or hosted model and tests the
 connection. Then try:
@@ -56,7 +86,7 @@ a newer release is out, checked at most once a day in the background; set
 ## Status
 
 <!-- readme:project-facts:start -->
-`v0.1.1` · Python `>=3.10` · standard-library runtime.
+`v0.1.1` · Python `>=3.10` · runtime dependencies: `windows-curses>=2.4; sys_platform == 'win32'`.
 
 Installed commands: `one`, `one-arena`, `one-bench`, `one-chat`, `one-parity`, `one-stress`, `one-toolprobe`.
 <!-- readme:project-facts:end -->

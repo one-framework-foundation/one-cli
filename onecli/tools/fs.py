@@ -231,7 +231,7 @@ def ls(workspace: str, path: str = ".", path_guards=None) -> str:
         with secureio.text_file(p) as fh:
             return f"{p} (file, {os.fstat(fh.fileno()).st_size} bytes)"
     with secureio.directory(p) as fd:
-        entries = [(name, stat.S_ISDIR(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode))
+        entries = [(name, stat.S_ISDIR(secureio.lstat_in(fd, name).st_mode))
                    for name in os.listdir(fd)]
     entries = [e for e in entries if listable(p / e[0], path_guards)]
     entries.sort(key=lambda e: (not e[1], e[0].lower()))

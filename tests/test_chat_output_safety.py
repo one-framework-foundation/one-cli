@@ -69,6 +69,7 @@ def isolated(tmp_path, monkeypatch):
     home = tmp_path / "operator"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
     ws = tmp_path / "ws"
     ws.mkdir()
     monkeypatch.chdir(ws)

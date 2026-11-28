@@ -97,3 +97,46 @@ def test_empty_bearer_is_rejected_without_crash(client, monkeypatch, path, autho
     monkeypatch.setattr(server.RELAY, "serve", forbidden)
     response = client.post(path, json={}, headers={"Authorization": authorization})
     assert response.status_code == 401
+
+
+def test_chat_over_real_loopback_http(monkeypatch):
+    """Exercise sockets and the actual ASGI server, with no paid provider."""
+    import socket
+    import threading
+    import urllib.request
+
+    import uvicorn
+
+    class FixtureRelay:
+        rungs = []
+        warnings = []
+
+        def serve(self, messages, max_tokens, temperature):
+            assert messages[0]['content'] == 'local acceptance'
+            return 'fixture', type('Backend', (), {'model': 'fixture'})(), Turn(text='loopback works'), []
+
+    monkeypatch.setattr(server, '_TOKENS', {'local-test-token': 'host:fixture'})
+    monkeypatch.setattr(server, 'RELAY', FixtureRelay())
+    sock = socket.socket()
+    sock.bind(('127.0.0.1', 0))
+    sock.listen(16)
+    port = sock.getsockname()[1]
+    app_server = uvicorn.Server(uvicorn.Config(server.app, log_level='error', lifespan='off'))
+    thread = threading.Thread(target=lambda: app_server.run(sockets=[sock]), daemon=True)
+    thread.start()
+    try:
+        request = urllib.request.Request(
+            f'http://127.0.0.1:{port}/v1/chat/completions',
+            data=json.dumps({'messages': [{'role': 'user', 'content': 'local acceptance'}]}).encode(),
+            headers={'Authorization': 'Bearer local-test-token', 'Content-Type': 'application/json'})
+        # The listening socket queues the request until uvicorn starts; no poll/sleep.
+        with urllib.request.urlopen(request, timeout=10) as response:
+            body = json.load(response)
+            assert response.status == 200
+            assert response.headers['x-onecli-relay-served-by'] == 'fixture'
+            assert body['choices'][0]['message']['content'] == 'loopback works'
+    finally:
+        app_server.should_exit = True
+        thread.join(timeout=10)
+        sock.close()
+    assert not thread.is_alive()

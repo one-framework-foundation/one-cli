@@ -73,6 +73,8 @@ def check_artifact(path: Path, inventory: dict) -> list[str]:
     errors = []
     if len(metadata) != 1:
         return [f'{path.name}: expected one distribution metadata file']
+    if RIGHTS_INVENTORY in files:
+        errors.append(f"{path.name}: release rights records belong in the tagged checkout")
     headers = BytesParser().parsebytes(metadata[0])
     if headers.get('License-Expression') != inventory.get('license_expression') or not inventory.get('license_expression'):
         errors.append(f'{path.name}: approved License-Expression missing or mismatched')

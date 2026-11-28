@@ -1,3 +1,4 @@
+import pytest
 import json
 from onecli import terminal
 from onecli import toolview
@@ -5,6 +6,7 @@ from onecli.terminal import cells
 from onecli.toolview import describe, result
 
 
+@pytest.mark.curses_ui
 def test_json_summary_and_lossless_expansion():
     raw = json.dumps({'items': [{'assessment': {'goal': 'example'}}], 'error': 'permission denied'})
     assert result(raw) == ['│ items: 1 items', '│ error: permission denied', '│ Ctrl-O: full tool output']
@@ -19,9 +21,10 @@ def test_json_summary_and_lossless_expansion():
     assert str(ui.transcript_rows(60)) == collapsed
 
 
+@pytest.mark.curses_ui
 def test_escape_interrupts_without_destroying_draft(monkeypatch):
     calls = []
-    monkeypatch.setattr(terminal.os, 'kill', lambda *args: calls.append(args))
+    monkeypatch.setattr(terminal, 'interrupt_turn', lambda: calls.append(()))
     ui = terminal.Surface()
     ui.draft = 'keep me'
     ui.busy = ui.allow_steer = True
@@ -34,11 +37,12 @@ def test_escape_interrupts_without_destroying_draft(monkeypatch):
     assert len(calls) == 1 and ui.draft == 'keep me'
 
 
+@pytest.mark.curses_ui
 def test_escape_between_turns_never_signals_the_process(monkeypatch):
     # busy is True from submit until the next read(), but SIGINT is only
     # survivable while the agent's try/except is armed (allow_steer).
     calls = []
-    monkeypatch.setattr(terminal.os, 'kill', lambda *args: calls.append(args))
+    monkeypatch.setattr(terminal, 'interrupt_turn', lambda: calls.append(()))
     ui = terminal.Surface()
     ui.busy = True
     for key in ('\x1b', '\x03'):
@@ -49,8 +53,9 @@ def test_escape_between_turns_never_signals_the_process(monkeypatch):
     assert len(calls) == 1
 
 
+@pytest.mark.curses_ui
 def test_paste_does_not_interrupt(monkeypatch):
-    monkeypatch.setattr(terminal.os, 'kill', lambda *a: (_ for _ in ()).throw(AssertionError('interrupt')))
+    monkeypatch.setattr(terminal, 'interrupt_turn', lambda: (_ for _ in ()).throw(AssertionError('interrupt')))
     ui = terminal.Surface()
     ui.busy = True
     for c in '\x1b[200~hello\nworld\x1b[201~':
@@ -59,6 +64,7 @@ def test_paste_does_not_interrupt(monkeypatch):
     assert ui.draft == 'hello\nworld'
 
 
+@pytest.mark.curses_ui
 def test_scrolling_stays_anchored_as_output_arrives():
     ui = terminal.Surface()
     ui.write('first\nsecond\nthird\n')

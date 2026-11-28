@@ -45,11 +45,12 @@ MAX_AUTO_RUNGS = 3
 
 @dataclass
 class Rung:
-    """One backend the turn can land on. `provider` is already built."""
+    """One backend in the chain. A skipped startup rung has no provider."""
 
     name: str
     provider: Any
     model: str = ""
+    backend: config.Backend | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -224,10 +225,12 @@ def drop_unhealthy(backends: list[config.Backend]
 
 def build(primary: config.Backend, spec: list[str] | None, *,
           build_provider, timeout: float = 600.0,
-          allow_auto: bool = True, allow_paid: bool = True) -> Chain:
+          allow_auto: bool = True, allow_paid: bool = True,
+          primary_unavailable: bool = False) -> Chain:
     """The chain this run walks. `spec` None means auto, [] means off."""
-    primary_rung = Rung(name=primary.name, provider=build_provider(primary, timeout),
-                        model=primary.model)
+    primary_provider = None if primary_unavailable else build_provider(primary, timeout)
+    primary_rung = Rung(name=primary.name, provider=primary_provider,
+                        model=primary.model, backend=primary)
     chain = Chain(rungs=[primary_rung])
     warnings: list[str] = []
 
@@ -250,15 +253,20 @@ def build(primary: config.Backend, spec: list[str] | None, *,
             backends = []
             chain.source = "off"
 
-    backends, skipped = drop_unhealthy(backends)
-    warnings.extend(skipped)
     if not allow_paid and not spec:
         # An implicit chain (auto or declared) never reaches a paid lane the
         # operator did not allow; a list they typed is already that allowance.
         policy = config._subscription_policy()
-        for b in [b for b in backends if policy.is_paid(b.base_url)]:
-            warnings.append(f"skipped fallback {b.name}: paid lane not allowed")
-        backends = [b for b in backends if not policy.is_paid(b.base_url)]
+        free_backends = []
+        for b in backends:
+            if policy.is_paid(b.base_url):
+                warnings.append(f"skipped fallback {b.name}: paid lane not allowed")
+            else:
+                free_backends.append(b)
+        backends = free_backends
+
+    backends, skipped = drop_unhealthy(backends)
+    warnings.extend(skipped)
 
     seen = {primary.name}
     for b in backends:
@@ -266,6 +274,6 @@ def build(primary: config.Backend, spec: list[str] | None, *,
             continue
         seen.add(b.name)
         chain.rungs.append(Rung(name=b.name, provider=build_provider(b, timeout),
-                                model=b.model))
+                                model=b.model, backend=b))
     chain.warnings = warnings
     return chain

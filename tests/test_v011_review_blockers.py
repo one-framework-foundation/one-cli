@@ -4,12 +4,13 @@ clauses, non-UTF-8 `!command` output, and malformed relay metadata."""
 from __future__ import annotations
 
 import io
+import re
 from types import SimpleNamespace
 
 import pytest
 
 from onecli import chat as chatlib
-from onecli import cli, config, permissions, presence, session
+from onecli import cli, config, permissions, presence, session, shells
 from onecli._vendor import dropins
 
 
@@ -170,3 +171,35 @@ def test_mcp_allow_clause_needs_every_value_to_match():
     assert not rule.matches("mcp__web__fetch", smuggled, "/tmp")
     assert rule.matches("mcp__web__fetch", smuggled, "/tmp", deny=True)
     assert not rule.matches("mcp__web__fetch", {}, "/tmp")
+
+
+# A `!` line runs in bash, as the bash tool does, not in the platform shell
+# (cmd.exe on Windows, often dash on Linux): a bash-ism means the same thing.
+BASHISM = "[[ 1 == 1 ]] && echo in-bash-${BASH_VERSION%%.*}"
+
+
+def test_chat_shell_runs_in_bash(tmp_path, monkeypatch):
+    monkeypatch.setattr(session, "SESSION_DIR", tmp_path / "sessions")
+    monkeypatch.setattr(presence, "refusal", lambda b: "")
+    c = chatlib.Chat(config.Backend(name="f", model="f", base_url="http://127.0.0.1:1"),
+                     out=io.StringIO(), err=io.StringIO(), stream=False)
+    c.workspace = str(tmp_path)
+    chatlib.shell(c, "!" + BASHISM)
+    assert re.search(r"in-bash-\d", c.staged[-1])
+
+
+def test_cli_shell_runs_in_bash(tmp_path):
+    seen = []
+    repl = SimpleNamespace(remember_shell=lambda cmd, out, code: seen.append((out, code)))
+    cli._shell(SimpleNamespace(workspace=str(tmp_path)), BASHISM, repl)
+    assert re.search(r"in-bash-\d", seen[0][0]) and seen[0][1] == 0
+
+
+def test_shell_lines_report_a_missing_bash(tmp_path, monkeypatch):
+    def gone(command):
+        raise shells.ShellUnavailable("no bash here")
+    monkeypatch.setattr(shells, "bash_argv", gone)
+    seen = []
+    repl = SimpleNamespace(remember_shell=lambda cmd, out, code: seen.append((out, code)))
+    cli._shell(SimpleNamespace(workspace=str(tmp_path)), "echo x", repl)
+    assert seen == [("no bash here", 127)]

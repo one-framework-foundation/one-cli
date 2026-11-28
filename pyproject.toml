@@ -8,7 +8,7 @@ version = "0.1.1"
 description = "Terminal coding agent that drives any model over the raw wire, with its own tool loop."
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = []
+dependencies = ["windows-curses>=2.4; sys_platform == 'win32'"]
 authors = [{ name = "Jesse Sep" }]
 # The one license has no SPDX id; PEP 639 names a custom license with a
 # LicenseRef-. Must equal license_expression in docs/release-rights.json.
@@ -26,15 +26,18 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-# What the relay actually needs at runtime. The core stays dependency-free:
-# `pip install one-core-cli` is still a CLI with no third-party imports.
+# What the relay actually needs at runtime. Only native Windows needs the
+# additional curses implementation; Linux and macOS use the standard library.
 relay = ["fastapi", "uvicorn", "httpx", "jsonschema"]
 # The one declared test dependency set. CI jobs install `.[test]` rather than
-# keeping their own handwritten lists.
-test = ["pytest", "fastapi", "uvicorn", "httpx", "jsonschema"]
+# keeping their own handwritten lists. It includes `lint`, so a local `.[test]`
+# runs the same ruff and mypy as CI.
+test = ["pytest", "pytest-xdist", "fastapi", "uvicorn", "httpx", "jsonschema", "one-core-cli[lint]"]
 # Pinned so a ruff release with new default rules cannot fail CI on its own.
 lint = ["ruff==0.15.12", "mypy==2.4.0", "types-jsonschema"]
-dev = ["build", "one-core-cli[test,lint]"]
+# build-release.py builds with --no-isolation, so the build backend comes from this
+# environment: the same setuptools floor as [build-system] requires.
+dev = ["build", "setuptools>=77", "one-core-cli[test,lint]"]
 
 [project.urls]
 Repository = "https://github.com/one-framework-foundation/one-cli"

@@ -35,11 +35,12 @@ options are yes and no, so `interaction/user-approval` and
 
 from __future__ import annotations
 
-import select
 import sys
 import time
 from dataclasses import dataclass, field
 from typing import Any
+
+from onecli import lineread
 
 # How long a question waits for a person by default.
 TIMEOUT = 300.0
@@ -77,6 +78,8 @@ class Asker:
         print(f"\n? {untrusted(str(question))}", file=out)
         for i, option in enumerate(options, 1):
             print(f"  {i}) {untrusted(str(option))}", file=out)
+        hint = "Choose a number or type an answer." if options else "Type an answer."
+        print(f"  {hint} /exit cancels the turn.", file=out, flush=True)
         if not self._in_tui(stdin):
             print("> ", end="", file=out, flush=True)
 
@@ -88,6 +91,8 @@ class Asker:
             return note
 
         answer = answer.strip()
+        if answer == "/exit":
+            raise KeyboardInterrupt
         # A number picks an option. Anything else is taken as typed - a person
         # answering "neither, use the third one" must not be silently mapped
         # onto option 3.
@@ -108,8 +113,8 @@ class Asker:
     def _read(self, stdin) -> str | None:
         """One line, or None if the deadline passes first.
 
-        `select` rather than a thread: the read has to be abandonable, and a
-        thread blocked on `input()` cannot be. A stdin with no file descriptor -
+        `lineread` rather than `input()` in a thread: the read has to be
+        abandonable, and a thread blocked on `input()` cannot be. A stdin with no file descriptor -
         a StringIO in a test - has no deadline to enforce and is read directly.
         """
         if self._in_tui(stdin):
@@ -120,7 +125,7 @@ class Asker:
         if self.timeout <= 0:
             return stdin.readline() or None
         try:
-            fileno = stdin.fileno()
+            stdin.fileno()
         except (AttributeError, OSError, ValueError):
             return stdin.readline() or None
 
@@ -130,11 +135,10 @@ class Asker:
             if remaining <= 0:
                 return None
             try:
-                ready, _, _ = select.select([fileno], [], [], remaining)
+                line = lineread.readline(stdin, remaining)
             except (OSError, ValueError):
                 return stdin.readline() or None
-            if ready:
-                line = stdin.readline()
+            if line is not None:
                 # EOF is not an answer, and re-selecting on a closed stdin
                 # spins hot: treat it as nobody being there.
                 return line if line else None

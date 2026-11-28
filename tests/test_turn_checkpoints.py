@@ -108,3 +108,75 @@ def test_each_assistant_turn_persists_finish_reason_usage_and_reasoning(tmp_path
     assert turns[1]['usage']['completion_tokens'] == 4096
     assert messages[turns[0]['index']]['tool_calls'][0]['id'] == 'a'
     assert messages[turns[1]['index']]['content'] == 'W. W. W.'
+
+
+def test_existing_agent_sees_updated_answer_policy_on_resume(tmp_path, monkeypatch):
+    """Policy updates reach the provider without replacing the agent or history."""
+    from onecli import progress_policy
+
+    seen = []
+
+    class Model:
+        def chat(self, messages, tools=None, **kwargs):
+            seen.append([dict(message) for message in messages])
+            return Turn(text='ok', finish_reason='stop')
+
+    agent = Agent(Model(), str(tmp_path), progress_policy={'enabled': True})
+    history = agent.run('start').messages
+    updated = progress_policy.PROMPT + '\nPolicy revision for reload verification.'
+    monkeypatch.setattr(progress_policy, 'PROMPT', updated)
+    resumed = agent.run('continue', messages=history).messages
+    assert any(message.get('content') == updated for message in seen[-1])
+    assert any(message.get('content') == 'start' for message in resumed)
+    assert sum(message.get('content') == updated for message in resumed) == 1
+    assert not any(message.get('content') == updated.split('\nPolicy revision')[0] for message in seen[-1])
+
+
+def test_existing_agent_sees_disk_reloaded_policy(tmp_path, monkeypatch):
+    """Turn-boundary disk refresh preserves the agent and conversation."""
+    import importlib
+    import onecli
+    from onecli import progress_policy
+
+    source = tmp_path / 'progress_policy.py'
+    original = progress_policy.PROMPT
+    source.write_text(__import__('pathlib').Path(progress_policy.__file__).read_text())
+    monkeypatch.setattr(onecli, '__path__', [str(tmp_path), *onecli.__path__])
+    seen = []
+
+    class Model:
+        def chat(self, messages, tools=None, **kwargs):
+            seen.append([dict(message) for message in messages])
+            return Turn(text='ok', finish_reason='stop')
+
+    agent = Agent(Model(), str(tmp_path), progress_policy={'enabled': True})
+    importlib.reload(progress_policy)
+    history = agent.run('start').messages
+    source.write_text(source.read_text() + '\nPROMPT += " Disk revision verified."\n')
+    importlib.invalidate_caches()
+    try:
+        agent.run('continue', messages=history)
+        assert any(m.get('content') == original + ' Disk revision verified.' for m in seen[-1])
+        assert not any(m.get('content') == original for m in seen[-1])
+        assert sum(m.get('content') == original + ' Disk revision verified.'
+                   for m in seen[-1]) == 1
+        assert any(m.get('content') == 'start' for m in seen[-1])
+    finally:
+        # Restore the shared module so subsequent tests cannot inherit this revision.
+        monkeypatch.undo()
+        importlib.reload(progress_policy)
+
+
+def test_disabling_progress_removes_previously_injected_policy(tmp_path):
+    from onecli import progress_policy
+
+    class Model:
+        def chat(self, messages, tools=None, **kwargs):
+            return Turn(text='ok', finish_reason='stop')
+
+    agent = Agent(Model(), str(tmp_path), progress_policy={'enabled': True})
+    history = agent.run('start').messages
+    agent.progress_policy['enabled'] = False
+    resumed = agent.run('continue', messages=history).messages
+    assert not any(m.get('content') == progress_policy.PROMPT for m in resumed)
+    assert any(m.get('content') == 'start' for m in resumed)

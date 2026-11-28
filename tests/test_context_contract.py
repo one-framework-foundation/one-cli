@@ -63,7 +63,7 @@ def test_task_snapshot_refreshes_on_new_assembly(tmp_path):
     assert Assembly(contract(refresh='task'), tmp_path, lambda p: None).reconcile(h)['appended'] == 1
 
 
-@pytest.mark.parametrize('mode', ['missing', 'oversize', 'stale', 'denied', 'escape'])
+@pytest.mark.parametrize('mode', ['missing', 'oversize', 'stale', 'denied', pytest.param('escape', marks=pytest.mark.symlink)])
 def test_required_fails_before_provider(tmp_path, mode):
     c = contract()
     if mode != "missing":
@@ -182,6 +182,7 @@ def test_optional_disappearance_invalidates_retained_evidence(tmp_path):
     assert a.reconcile(h)['appended'] == 0
 
 
+@pytest.mark.skipif(not hasattr(__import__('os'), 'mkfifo'), reason='FIFOs are POSIX-only')
 def test_non_file_reference_cannot_block_on_fifo(tmp_path):
     import os
     os.mkfifo(tmp_path / 'a')

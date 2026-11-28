@@ -22,7 +22,7 @@ from __future__ import annotations
 import os
 import sys
 
-from onecli import config, presence, render
+from onecli import config, fallback, presence, render
 
 MODES = ("ask", "error", "fallback")
 DEFAULT_MODE = "ask"
@@ -108,7 +108,8 @@ def resolve(args, primary, reason: str):
     # even when it is unavailable and fallback was requested.
     options = [] if primary.source == "flag" else suggestions(primary)
     how = mode(args)
-    print(render.red(reason), file=sys.stderr)
+    if _interactive(args):
+        print(render.red(reason), file=sys.stderr)
     if how == "fallback":
         eligible = [b for b, paid in options if not paid or allow_paid(args)]
         if eligible:
@@ -123,14 +124,31 @@ def resolve(args, primary, reason: str):
     print(listing(options), file=sys.stderr)
     if how == "ask" and options and _interactive(args):
         return _ask(options)
+    if not _interactive(args):
+        # A parent process may show the LAST stderr line to a person, so
+        # it must be the reason, not the "-m" instruction meant for a terminal.
+        print(render.red(reason), file=sys.stderr)
     return None
 
 
-def chain_spec(args, spec):
-    """The fallback spec for this run. An explicitly named model gets no
-    implicit chain (auto or the drop-in's declared one) unless the mode is
-    `fallback`; `--fallback-model` / ONE_CLI_FALLBACK stay the explicit opt-in.
+def report(args, name: str, error: str, options) -> None:
+    """A named model failed mid-run: alternatives, with the reason last when
+    a parent process rather than a person reads stderr."""
+    if _interactive(args):
+        print(render.red(f"{name}: {reason_of(error)}"), file=sys.stderr)
+    print(listing(options), file=sys.stderr)
+    if not _interactive(args):
+        print(render.red(f"{name} {reason_of(error)}: {render.untrusted(error)}"),
+              file=sys.stderr)
+
+
+def chain_spec(args, spec, primary=None):
+    """A named model uses its declared chain when no override is supplied.
+
+    Discovery still requires fallback mode. A declaration stays distinct from
+    an explicit list so the normal paid-lane filter applies.
     """
-    if spec is None and getattr(args, "model", None) and mode(args) != "fallback":
+    if (spec is None and getattr(args, "model", None) and mode(args) != "fallback"
+            and not fallback.declared_for(primary)):
         return []
     return spec

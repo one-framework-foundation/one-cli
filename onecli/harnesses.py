@@ -189,9 +189,11 @@ def _env(cell: Cell, extra: dict[str, str], isolate_home: bool = True) -> dict[s
     # exits 0, so it keeps the real one and reads that box's ~/.qwen settings.
     # Worth knowing when reading its rows - the credential scrub above still
     # applies, so it can only reach the endpoint we hand it.
+    # Windows resolves `~` from USERPROFILE, not HOME, so both must move or
+    # the child writes runs and analysis into the operator's real ~/.one-cli.
     if isolate_home:
-        env["HOME"] = str(cell.cfg_dir)
-    env["PATH"] = ":".join([str(d) for d in EXTRA_BINS] + [env.get("PATH", "")])
+        env["HOME"] = env["USERPROFILE"] = str(cell.cfg_dir)
+    env["PATH"] = os.pathsep.join([str(d) for d in EXTRA_BINS] + [env.get("PATH", "")])
     env.update(extra)
     return env
 

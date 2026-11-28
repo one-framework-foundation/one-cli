@@ -5,6 +5,8 @@ turn a wheel notch into several Up/Down keys in one write. A burst must scroll
 the transcript; a lone arrow must keep its history meaning.
 """
 import io
+import shutil
+from subprocess import CompletedProcess
 
 from onecli import terminal
 from onecli.terminal import Surface
@@ -16,8 +18,10 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def outside_tmux(monkeypatch):
-    # The suite may itself run in tmux; a copy must never reach its buffers.
-    monkeypatch.delenv('TMUX', raising=False)
+    # Keep copies away from the developer's terminal and clipboard.
+    for name in ('TMUX', 'TMUX_PANE', 'DISPLAY', 'WAYLAND_DISPLAY', 'SSH_CONNECTION', 'SSH_TTY'):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(shutil, 'which', lambda name: None)
 
 
 def feed(ui, text):
@@ -163,3 +167,45 @@ def test_clipboard_inside_tmux_asks_tmux_to_load_the_buffer(monkeypatch):
     assert ui.clipboard('hi') is True
     assert calls == [(['tmux', 'load-buffer', '-w', '-'], b'hi')]
     assert ui.raw_out.getvalue() == ''
+
+
+@pytest.mark.parametrize(('ssh_at_start', 'tmux_client', 'desktop'), [
+    (False, b'-SSH_CONNECTION\n1\n', True),
+    (True, b'SSH_CONNECTION=client 1234 server 22\n1\n', False),
+    (False, b'SSH_CONNECTION=client 1234 server 22\n1\n', False),
+    (False, b'-SSH_CONNECTION\n2\n', False),
+    (False, b'', False),
+])
+def test_tmux_drag_copies_only_on_release(monkeypatch, ssh_at_start, tmux_client, desktop):
+    calls = []
+    client_query = ['tmux', 'show-environment', '-t', '%1', 'SSH_CONNECTION',
+                    ';', 'display-message', '-p', '-t', '%1', '#{session_attached}']
+
+    def run(command, **kwargs):
+        if command == client_query:
+            calls.append((command, None))
+            return CompletedProcess(command, int(not tmux_client), stdout=tmux_client)
+        calls.append((command, kwargs['input']))
+        return CompletedProcess(command, 0)
+
+    monkeypatch.setenv('TMUX', '/tmp/tmux-1/default,1,0')
+    monkeypatch.setenv('TMUX_PANE', '%1')
+    monkeypatch.setenv('DISPLAY', ':0')
+    if ssh_at_start:
+        monkeypatch.setenv('SSH_CONNECTION', 'client 1234 server 22')
+    monkeypatch.setattr(shutil, 'which', lambda name: name if name == 'xclip' else None)
+    monkeypatch.setattr(terminal.subprocess, 'run', run)
+    ui = Surface()
+    ui.panel_rows = {5: 'café'}
+    feed(ui, '\x1b[<0;1;6M\x1b[<32;4;6M')
+    assert not calls
+    feed(ui, '\x1b[<0;4;6m')
+    expected = [] if ssh_at_start else [(client_query, None)]
+    if desktop:
+        expected.extend([
+            (['xclip', '-selection', 'clipboard'], 'café'.encode()),
+            (['tmux', 'load-buffer', '-'], 'café'.encode()),
+        ])
+    else:
+        expected.append((['tmux', 'load-buffer', '-w', '-'], 'café'.encode()))
+    assert calls == expected

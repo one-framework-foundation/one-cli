@@ -67,3 +67,38 @@ transport-budget profile, not this isolated profile. General coding agents still
 need an independently enforced tools/effects sandbox. The tariff and
 billable-token bounds in the policy are the operator's to audit; one-cli does not
 certify them.
+
+## Host-governed effects (embedding API)
+
+A trusted embedding host may pass `governed_tools=GovernedTools(...)` to `Agent`
+with `request_budget_isolated=True` and the existing `RequestAdmission`. This
+reuses the isolated loop and wire reservations. It advertises only the supplied
+`governed_...` client function tools. It never dispatches the ordinary toolkit,
+code mode, native child spawners, hooks or MCP. The CLI does not load host
+callbacks or grant arbitrary tools through a configuration file.
+
+Each immutable `ToolGrant` names a schema, a host authorizer and a host handler.
+Schemas describe arguments; they do not grant authority. The authorizer must
+return exactly `True` for the specific arguments. It runs again immediately
+before dispatch, after event callbacks. Arguments and returned schemas are
+copied; input/output sizes and the serial call count are bounded. Every admitted
+attempt consumes a call, and a handler exception or invalid result closes the
+adapter without exposing exception contents. Existing consumers resolve decision
+behavior through the module on each call, retaining quotas across a reload.
+
+The host remains responsible for bounded handlers, durable idempotency,
+cancellation, authorization and delivery receipts. A handler launching a child
+must require that child's audited route to reopen the SAME protected budget
+ledger with `create=False`, before any provider request. It must use its existing
+job registry and controls. Rebuilding the adapter does not renew a durable grant.
+No default child launcher, arbitrary command, network client or effect is granted.
+A callback that spends outside the shared ledger invalidates whole-run budgeting.
+This API alone does not certify an integration, tariff, token bound or provider.
+
+Prior art: this extends the existing isolated `SandboxTools` dispatch boundary
+and `RequestBudget` ledger. SQLite's [transaction semantics](https://www.sqlite.org/lang_transaction.html)
+support the existing atomic check-and-reserve. MCP's
+[tool specification](https://modelcontextprotocol.io/specification/latest/server/tools)
+separates advertised tool schemas from host authorization. General MCP and shell
+execution remain excluded because they cannot establish this grant's effects or
+shared request-budget inheritance.

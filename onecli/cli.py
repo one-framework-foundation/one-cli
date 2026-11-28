@@ -8,6 +8,7 @@ tools and the same transcript format.
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import json
 import os
 import pathlib
@@ -17,7 +18,7 @@ import sys
 import time
 from typing import Any
 
-from onecli import __version__, config, context, fallback, media, presence, providers, render, session, tui, unavailable
+from onecli import __version__, config, context, fallback, media, presence, providers, render, restart_wait, session, shells, tui, unavailable
 from onecli.serving import cli as serving_cli
 from onecli import tools as toolkit
 from onecli.tools import shell as shelltool
@@ -149,6 +150,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--read-only", action="store_true",
                    help="Withhold write, edit and bash from the model, and "
                         "refuse them at call time if it names one anyway.")
+    p.add_argument("--no-tools", action="store_true",
+                   help="Headless prompt only. Disable model tools, MCP startup and @path expansion.")
     p.add_argument("--guard", action="append", metavar="CMD", default=[],
                    help="Program consulted before every tool call. Reads the "
                         "call as JSON on stdin; exit 2 blocks it and stderr is "
@@ -256,6 +259,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--on-unavailable-model", dest="on_unavailable_model",
                    choices=unavailable.MODES, default=None,
                    help="When the model named with -m is offline or fails: "
+                        "try the provider's declared backups when enabled. Otherwise "
                         "`ask` (default; a terminal offers online alternatives, "
                         "otherwise as `error`), `error` (exit 2 with the "
                         "alternatives), or `fallback` (switch to the first online "
@@ -343,6 +347,13 @@ def build_parser() -> argparse.ArgumentParser:
                         "file. For a parent process with a large prompt to "
                         "inject: an argv string is capped at 128KB by the "
                         "kernel, a file is not. Refused alongside --system.")
+    p.add_argument("--turn-context-file", metavar="PATH",
+                   help="Context for this prompt only, from a file: what a "
+                        "parent process assembled for the turn (notes, recalled "
+                        "memory, pending work). The model sees it framed ahead "
+                        "of the prompt; the saved session keeps it for this "
+                        "turn only, so a resumed session never re-sends it. "
+                        "Needs a one-shot prompt.")
     p.add_argument("-r", "--resume", nargs="?", const="@last",
                    help="Continue a session. Bare -r resumes the newest.")
     p.add_argument("--json", action="store_true",
@@ -397,6 +408,7 @@ def cmd_list(args=None) -> int:
         # their own schedule. api_key is never included.
         print(json.dumps([{"name": b.name, "model": b.model, "wire": b.wire,
                            "base_url": b.base_url, "source": b.source,
+                           "tools": b.tools,
                            "status": state[b.name],
                            "reason": presence.reason(b, state[b.name])}
                           for b in found], indent=2))
@@ -459,6 +471,14 @@ def _exit_for(stopped: str) -> int:
     return {"answered": 0, "error": 2}.get(stopped, 1)
 
 
+def _run_error(args, code: str, message: str, *, reported: bool = False) -> int:
+    if args.json:
+        print(json.dumps({"stopped": "error", "error_code": code, "error": message}))
+    elif not reported:
+        print(render.red(render.untrusted(message)), file=sys.stderr)
+    return 2
+
+
 def _check_workspace(path: str) -> None:
     """Refuse a workspace we cannot work in, before anything is paid for.
 
@@ -490,6 +510,18 @@ def _want_stream(args) -> bool:
     return args.stream
 
 
+def _startup_wait_beat(args):
+    """Per-poll beat while the startup gate waits out a restarting server.
+
+    Under --json a parent counts only NDJSON progress as life, so the wait
+    must emit it or the parent kills the run before the server is back.
+    """
+    if not getattr(args, "json", False):
+        return None
+    emit = events.emitter(sys.stderr)
+    return lambda waited: emit("backend_wait", {"waited_s": waited})
+
+
 def _run_emitter(args, state: dict):
     """The live NDJSON sink for a run, or None when nobody would read it.
 
@@ -503,7 +535,7 @@ def _run_emitter(args, state: dict):
         if getattr(args, "text_events", False):
             sinks.append(events.emitter(
                 sys.stderr, step=lambda: state.get("step", 0),
-                include_text=True))
+                include_text=True, buffer_answers=bool(getattr(args, "done_check", False))))
         else:
             sinks.append(events.emitter(
                 sys.stderr, step=lambda: state.get("step", 0)))
@@ -535,6 +567,7 @@ def _tracer(quiet: bool, state: dict | None = None, model: str = "",
     state = state if state is not None else {"step": 0}
     state.setdefault("step", 0)
     live: dict[str, Any] = {"spin": None}
+    streamed_text: list[str] = []
 
     def halt() -> None:
         """Clear any running rail before anything is printed on that line."""
@@ -580,6 +613,7 @@ def _tracer(quiet: bool, state: dict | None = None, model: str = "",
             # Final-answer suppression belongs to this response, not an earlier
             # tool-bearing response that happened to stream successfully.
             state["streamed"] = False
+            streamed_text.clear()
             # Waiting on the model. The rail is fed by tokens, so it moves only
             # while the wire is actually delivering - and freezes, greyed, with
             # a waiting time when it is not. It has to start BEFORE the request,
@@ -589,6 +623,10 @@ def _tracer(quiet: bool, state: dict | None = None, model: str = "",
             return
         if kind in ("acknowledgment", "progress_update"):
             settle()
+            # The event still goes to emit above. Skip only the terminal copy
+            # if the complete progress text already arrived as deltas.
+            if kind == "progress_update" and data["text"] == "".join(streamed_text):
+                return
             if not quiet:
                 print(render.untrusted(data["text"]), file=sys.stderr, flush=True)
             return
@@ -612,10 +650,16 @@ def _tracer(quiet: bool, state: dict | None = None, model: str = "",
                 # rest of its sequence has not arrived yet.
                 sys.stdout.write(render.untrusted(data["chunk"]))
                 sys.stdout.flush()
+                streamed_text.append(data["chunk"])
                 state["streamed"] = True
                 state["midline"] = not data["chunk"].endswith("\n")
             elif live["spin"] is not None:
                 live["spin"].feed(len(data.get("chunk", "")))
+            return
+        if kind == "wire_activity":
+            # Liveness, raised once per wire line while an answer streams. It
+            # prints nothing, so it must not settle: that would end the
+            # answer's line after every chunk.
             return
         if quiet:
             return
@@ -685,6 +729,8 @@ def _tracer(quiet: bool, state: dict | None = None, model: str = "",
 
 
 def _safe_build_provider(b, timeout, args):
+    if getattr(args, "no_tools", False):
+        b = replace(b, tools=False)
     try:
         provider = providers.build(
             b, timeout, effort=getattr(args, "effort", "auto"),
@@ -734,6 +780,69 @@ def _budget_sandbox(args):
         raise ValueError('invalid host sandbox grant fields') from exc
 
 
+# A system prompt past this share of the window leaves too little for the
+# conversation and the reply; the turn truncates or fails before the model
+# reads the user's message.
+SYSTEM_SHARE_WARN = 0.80
+
+
+def _warn_system_share(system: str | None, window: int | None) -> bool:
+    """Warn on stderr when the system prompt alone exceeds SYSTEM_SHARE_WARN.
+
+    Always on stderr, also under --json: a host that reads only stdout still
+    logs stderr, and this is the one line that explains a truncated turn.
+    """
+    if not system or not window:
+        return False
+    # Conservative count: the 4-char estimate is a floor, and a floor would
+    # stay quiet on exactly the prompt that truncates the turn.
+    used = len(system) // context.UNMEASURED_CHARS_PER_TOKEN
+    if used <= window * SYSTEM_SHARE_WARN:
+        return False
+    print(render.yellow(
+        f"system prompt is up to ~{used} tokens, {100 * used // window}% of the "
+        f"{window}-token context window (warn above "
+        f"{int(SYSTEM_SHARE_WARN * 100)}%) - shrink it or raise the window"),
+        file=sys.stderr)
+    return True
+
+
+def _fallback_spec(args, backend):
+    spec = (fallback.parse_spec(args.fallback_model)
+            if args.fallback_model is not None else fallback.spec_from_env())
+    return unavailable.chain_spec(args, spec, backend)
+
+
+def _build_fallback(args, backend, spec, *, primary_unavailable=False):
+    return fallback.build(
+        backend, spec,
+        build_provider=lambda b, timeout: _safe_build_provider(b, timeout, args),
+        timeout=args.timeout,
+        # Explicit endpoints authorize neither discovery nor an implicit chain.
+        allow_auto=backend.source != "flag",
+        allow_paid=not args.model or unavailable.allow_paid(args),
+        primary_unavailable=primary_unavailable,
+    )
+
+
+def _declared_startup_chain(args, backend, reason):
+    if (args.require_priced_budget or backend.source == "flag"
+            or not fallback.declared_for(backend) or _fallback_spec(args, backend) is not None):
+        return None
+    from onecli import run_limits
+    if run_limits.load(os.path.abspath(args.workspace)):
+        return None
+    chain = _build_fallback(args, backend, None, primary_unavailable=True)
+    note = chain.advance(reason)
+    if note:
+        print(render.yellow(f"{note['from']} fell back to {note['to']}: {reason}"),
+              file=sys.stderr)
+        return chain
+    for warning in chain.warnings:
+        print(render.yellow(f"fallback chain: {warning}"), file=sys.stderr)
+    return None
+
+
 def _context_settings(args, backend) -> dict:
     """Everything the agent needs to bound a run, resolved once.
 
@@ -755,21 +864,12 @@ def _context_settings(args, backend) -> dict:
             f"no known price for {backend.model} - counting tokens only, "
             "--max-budget-usd cannot stop this run"), file=sys.stderr)
 
-    chain = fallback.build(
-        backend,
-        unavailable.chain_spec(
-            args, fallback.parse_spec(args.fallback_model)
-            if args.fallback_model is not None else fallback.spec_from_env()),
-        build_provider=lambda b, timeout: _safe_build_provider(b, timeout, args),
-        timeout=args.timeout,
-        # An explicit --base-url is a statement about where this run goes.
-        # Ranking the drop-in dir underneath it would answer somewhere the
-        # operator never named; a chain they DID name still applies.
-        allow_auto=backend.source != "flag",
-        # A model the operator named only falls onto a paid lane if they said
-        # so; an unnamed run keeps the chain it always had.
-        allow_paid=not args.model or unavailable.allow_paid(args),
-    )
+    chain = vars(args).pop("_startup_fallback_chain", None)
+    if chain is None:
+        chain = _build_fallback(args, backend, _fallback_spec(args, backend))
+    else:
+        for rung in chain.rungs[chain.cursor:]:
+            providers.bind_session(rung.provider, args._session_id)
     if not args.json:
         for rung in chain.rungs:
             decision = getattr(rung.provider, "effort_decision", None) or {}
@@ -837,10 +937,14 @@ def _system(args, mode: str) -> str:
     # the user's home directory to it.
     bounded_host = bool(getattr(args, 'system_file', None) and
                           run_limits.load(os.path.abspath(args.workspace)))
+    no_tools = getattr(args, "no_tools", False)
+    base = DEFAULT_SYSTEM
+    if no_tools:
+        base = "You are an assistant. Respond to the request using the supplied input."
     return permissions.compose_system(
-        args.system or DEFAULT_SYSTEM,
+        args.system or base,
         workspace=os.path.abspath(args.workspace),
-        mode=mode,
+        mode="default" if no_tools else mode,
         project=not args.no_project_context and not bounded_host
                 and not getattr(args, "request_budget_isolated", False),
         trust_project=getattr(args, "trust_project_config", False),
@@ -983,7 +1087,7 @@ def _mcp(args):
     config must not cost the operator the whole run, and a silent skip would
     leave them wondering why a tool is missing.
     """
-    if getattr(args, "request_budget_isolated", False):
+    if getattr(args, "no_tools", False) or getattr(args, "request_budget_isolated", False):
         return None
     try:
         specs = mcplib.load_configs(args.mcp_config,
@@ -1235,6 +1339,9 @@ def _progress_policy(args):
     mask = select(getattr(args, 'mask', None))
     result = progress.resolve((mask.loop_policy or {}).get('progress_policy') if mask else None)
     result = progress.resolve(spec.progress_policy if spec else None, base=result)
+    inherited = os.environ.get("ONE_PROGRESS_POLICY")
+    if inherited is not None:
+        result = progress.resolve(json.loads(inherited), base=result)
     overrides = {}
     for flag, key in (("progress_seconds", "seconds"), ("progress_tool_calls", "tool_calls")):
         value = getattr(args, flag, None)
@@ -1349,6 +1456,13 @@ def _agent_system(args, mode: str, preset: sublib.Preset | None) -> str:
     return system + _startup_block(args)
 
 
+def _checked_system(args, mode: str, preset, window: int | None) -> str:
+    """The system prompt actually sent, warned on against the window."""
+    system = _agent_system(args, mode, preset)
+    _warn_system_share(system, window)
+    return system
+
+
 _STARTUP_OPEN = "\n\n<onecli-session-start-context>\n"
 _STARTUP_CLOSE = "\n</onecli-session-start-context>"
 
@@ -1392,6 +1506,19 @@ def _startup_history(args, messages):
     return history
 
 
+def _invocation_history(args, messages, system):
+    """An explicit host system file is current policy; history keeps dialogue.
+
+    Without a host file retain the saved policy, as ordinary CLI resumes do.
+    The host file and current workspace context are composed before this call.
+    """
+    if not messages or not getattr(args, "system_file", None):
+        return messages
+    return [{"role": "system", "content": system}] + [
+        dict(message) for message in messages if message.get("role") != "system"
+    ]
+
+
 def _loop_guard(args) -> loops.LoopGuard:
     return loops.LoopGuard(repeat_limit=max(0, args.repeat_limit),
                            deadline=max(0.0, args.tool_deadline),
@@ -1414,12 +1541,22 @@ def run_once(args, backend, prior: list[dict] | None, sid: str) -> int:
     # rather than started again. A fresh session simply has no records to read.
     todos = None if getattr(args, "request_budget_isolated", False) else todolib.load(sid)
     streaming = _want_stream(args)
-    state = {"step": 0, "stream": streaming, "streamed": False}
+    # The wire can keep streaming liveness while an answer awaits its check.
+    state = {"step": 0, "stream": streaming and not args.done_check, "streamed": False}
+    done_check: dict[str, str | int] | None = (
+        {"status": "not_run"} if args.done_check else None)
     tracer = _tracer(args.quiet or args.json, state, backend.model,
                      emit=_run_emitter(args, state))
 
     def record_event(kind, data):
-        if kind in ('context_selection', 'request_context', 'assistant_turn'):
+        nonlocal done_check
+        if kind == "acceptance_check" and args.done_check:
+            done_check = {
+                "status": "passed" if data["passed"] else "failed",
+                **{key: data[key] for key in ("exit_code", "reason") if key in data},
+            }
+        if kind in ('context_selection', 'request_context', 'assistant_turn', 'source_validation',
+                    'source_validation_skipped', 'artifact_change', 'artifact_verified', 'acceptance_check'):
             session.append(sid, {'kind': kind, **data})
         if kind == "checkpoint":
             session.append(sid, {"kind": "messages", "messages": data["messages"]})
@@ -1432,19 +1569,35 @@ def run_once(args, backend, prior: list[dict] | None, sid: str) -> int:
     feedback_fd = getattr(args, "feedback_fd", None)
     feedback = TurnFeedback(feedback_fd) if feedback_fd is not None else None
     turn_guard = _guards(args, mode)
+    startup_chain = getattr(args, "_startup_fallback_chain", None)
+    settings = _context_settings(args, backend)
+    requested = startup_chain.rungs[0] if startup_chain is not None else backend
+    if startup_chain is not None:
+        for note in startup_chain.history:
+            record_event("fallback", note)
+    system = _checked_system(args, mode, as_preset, settings.get("context_window"))
+    prior = _invocation_history(args, prior, system)
+    # A backend declared tool-incapable (ONE_PROVIDER_TOOLS=none) runs as plain
+    # chat: no tool surface, and none of the tool-loop framing either - the
+    # first-response gate and the progress prompt both talk about tools, which
+    # is exactly what sets a small model off. The wire drops schemas as well.
+    no_tools = getattr(args, "no_tools", False)
+    chat_only = no_tools or not getattr(backend, "tools", True)
     agent = Agent(
         session_id=sid,
         turn_feedback=feedback,
         **_mask_options(args),
         workspace=os.path.abspath(args.workspace),
-        system=_agent_system(args, mode, as_preset),
+        system=system,
         progressive_context=_progressive_context(args),
         max_steps=args.max_steps,
-        soft_turn_seconds=args.soft_turn_seconds,
-        response_gate=_response_gate(args),
+        response_gate="off" if chat_only else _response_gate(args),
+        host_context=bool(args.no_project_context),
         meditate=getattr(args, "meditate", False),
-        progress_policy=_progress_policy(args),
-        tool_names=_surface(args, mode, as_preset),
+        progress_policy=({**_progress_policy(args), "enabled": False} if chat_only
+                         else _progress_policy(args)),
+        soft_turn_seconds=args.soft_turn_seconds,
+        tool_names=[] if chat_only else _surface(args, mode, as_preset),
         on_event=record_event,
         # JSON controls stdout formatting, not the provider transport. Real
         # arrivals go to the throttled stderr emitter; stdout stays one object.
@@ -1459,9 +1612,9 @@ def run_once(args, backend, prior: list[dict] | None, sid: str) -> int:
         loop_guard=_loop_guard(args),
         jobs=jobs_store,
         asker=_asker(args, False, tracer),
-        spawner=_spawner(args, presets),
+        spawner=None if no_tools else _spawner(args, presets),
         todos=todos,
-        **_context_settings(args, backend),
+        **settings,
     )
 
     prompt = with_perceptions(args, " ".join(args.prompt))
@@ -1469,7 +1622,7 @@ def run_once(args, backend, prior: list[dict] | None, sid: str) -> int:
     # REPL only, so `one "explain @src/parser.py"` from a shell sent the
     # literal string and the model had to go read the file - the one shape a
     # script or a parent process is most likely to type.
-    prompt, mentioned = ((prompt, []) if getattr(args, "request_budget_isolated", False)
+    prompt, mentioned = ((prompt, []) if no_tools or getattr(args, "request_budget_isolated", False)
                          else mentions.expand(prompt, os.path.abspath(args.workspace),
                                               path_guards=permissions.path_guards(turn_guard)))
     if mentioned and not (args.quiet or args.json):
@@ -1479,7 +1632,8 @@ def run_once(args, backend, prior: list[dict] | None, sid: str) -> int:
     if submitted is None:
         print(render.red(f"prompt blocked: {refusal}"), file=sys.stderr)
         return 2
-    prompt = submitted
+    # After the hooks: they judge what the user asked, not the caller's notes.
+    prompt = hooklib.frame_turn_context(getattr(args, "turn_context", ""), submitted)
     if not (args.quiet or args.json):
         print(_run_header(args, backend, agent.chain, mode), file=sys.stderr)
         _echo_orc(args, presets)
@@ -1524,10 +1678,13 @@ def run_once(args, backend, prior: list[dict] | None, sid: str) -> int:
         out["result"] = result
         out["elapsed"] = elapsed = time.monotonic() - started
         out["status"] = str(result.stopped or "")
-        session.append(sid, {"kind": "run", "backend": backend.name,
+        failure = getattr(result, "failure", None)
+        session.append(sid, {"kind": "run", "backend": requested.name,
                              "answered_on": agent.chain.current.name,
-                             "model": backend.model, "prompt": prompt,
+                             "model": requested.model, "prompt": prompt,
                              "caller": _caller(),
+                             **({"budget_reason": result.error} if result.stopped in
+                                ("budget", "budget_time", "budget_input", "budget_usd") else {}),
                              # What the run actually spent. Without it the record
                              # can say a run happened but not what it cost, so
                              # "sum the damage" is unanswerable after the fact.
@@ -1535,6 +1692,7 @@ def run_once(args, backend, prior: list[dict] | None, sid: str) -> int:
                              "request_usage": [dict(step.turn.usage) for step in result.steps],
                              "request_effort": [dict(step.turn.request_effort) for step in result.steps],
                              "request_finish_reasons": [step.turn.finish_reason for step in result.steps],
+                             **({"failure": failure} if failure else {}),
                              "bounded_http_attempts": agent.wire_requests if agent.run_limits else None,
                              "stopped": result.stopped,
                              "seconds": elapsed, "mask": getattr(result, "mask", None)})
@@ -1544,17 +1702,24 @@ def run_once(args, backend, prior: list[dict] | None, sid: str) -> int:
             print(json.dumps({
                 "session": sid,
                 "permission_mode": mode,
-                "backend": backend.name,
-                "model": backend.model,
+                "backend": requested.name,
+                "model": requested.model,
                 # Which rung actually answered. Equal to `backend` unless the chain
                 # moved; a caller attributing a result to a model reads this one.
                 "answered_on": agent.chain.current.name,
                 "wire": backend.wire,
+                "tools": not chat_only,
                 "text": result.text,
                 "steps_text": result.steps_text,
                 "answer_advisories": result.answer_advisories,
                 "stopped": result.stopped,
                 "error": result.error,
+                **({"error_code": "provider_error"} if result.stopped == "error" else {}),
+                **({"failure": failure} if failure else {}),
+                "done_check": done_check,
+                "text_status": ("unchecked" if done_check is None else
+                                "verified" if result.stopped == "answered"
+                                and done_check["status"] == "passed" else "unverified"),
                 "steps": len(result.steps),
                 "tool_calls": result.tool_calls,
                 "mask": getattr(result, "mask", None),
@@ -1586,16 +1751,23 @@ def run_once(args, backend, prior: list[dict] | None, sid: str) -> int:
         if result.stopped == "context":
             print(render.red(f"context blocked: {render.untrusted(result.error)}"), file=sys.stderr)
         if result.stopped == "error":
+            if result.text:
+                if state["streamed"]:
+                    tracer.settle()
+                else:
+                    print(render.untrusted(result.text))
             print(render.red(f"provider error: {render.untrusted(result.error)}"), file=sys.stderr)
             if args.model and agent.chain.cursor == 0:
-                print(render.red(f"{backend.name}: {render.untrusted(unavailable.reason_of(result.error))}"),
-                      file=sys.stderr)
-                print(unavailable.listing([] if backend.source == "flag" else unavailable.suggestions(backend)), file=sys.stderr)
+                unavailable.report(args, backend.name, result.error,
+                                   [] if backend.source == "flag" else unavailable.suggestions(backend))
             return _exit_for(result.stopped)
         if result.stopped == "empty":
             print(render.yellow(render.untrusted(result.error)), file=sys.stderr)
             return _exit_for(result.stopped)
 
+        if result.stopped == "unverified":
+            print(render.yellow(f"Unverified: {render.untrusted(result.error)}"),
+                  file=sys.stderr, flush=True)
         if result.text:
             # A streamed answer is already on stdout; reprinting it doubles it. All
             # that is owed is the newline the stream never wrote.
@@ -1603,11 +1775,12 @@ def run_once(args, backend, prior: list[dict] | None, sid: str) -> int:
                 tracer.settle()
             else:
                 print(render.untrusted(result.text))
-        speak_answer(args, result.text, sid)
+        if result.stopped != "unverified":
+            speak_answer(args, result.text, sid)
         if mode == "plan":
             print(render.dim("plan mode - no changes were made."), file=sys.stderr)
         if result.stopped in ("budget", "budget_input", "budget_usd", "truncated",
-                              "unverified"):
+                              "denied"):
             # `truncated` prints the answer above and the caveat here. The text
             # was recovered from completed steps, not spoken as a final reply,
             # and a reader who is not told that reads it as one.
@@ -1690,6 +1863,7 @@ def _interactive_loop(args, backend, prior, sid, client=None):
     messages = prior
     settings = _context_settings(args, backend)
     chain = settings["chain"]
+    warned_share = None
     from onecli import terminal
     if terminal.ACTIVE is None:
         print(_banner(args, backend, chain, mode, sid))
@@ -1818,25 +1992,33 @@ def _interactive_loop(args, backend, prior, sid, client=None):
             continue
         args.prompt = [prompt]
         messages = _startup_history(args, messages)
-        istate = {"step": 0, "stream": streaming, "streamed": False}
+        istate = {"step": 0, "stream": streaming and not args.done_check, "streamed": False}
         itracer = _tracer(args.quiet, istate, backend.model)
         def context_tracer(kind, data):
-            if kind in ('context_selection', 'request_context', 'assistant_turn'):
+            if kind in ('context_selection', 'request_context', 'assistant_turn', 'source_validation',
+                        'source_validation_skipped', 'artifact_change', 'artifact_verified', 'acceptance_check'):
                 session.append(sid, {'kind': kind, **data})
             # Mid-turn, as run_once does: a long turn that is killed or
             # crashes otherwise leaves nothing of itself on disk.
             if kind == "checkpoint":
                 session.append(sid, {"kind": "messages", "messages": data["messages"]})
             itracer(kind, data)
+        # Once per distinct prompt and window, not every turn.
+        system = _agent_system(args, mode, as_preset)
+        messages = _invocation_history(args, messages, system)
+        if (system, settings.get("context_window")) != warned_share:
+            warned_share = (system, settings.get("context_window"))
+            _warn_system_share(*warned_share)
         agent = Agent(
             session_id=sid,
             **_mask_options(args),
             workspace=os.path.abspath(args.workspace),
-            system=_agent_system(args, mode, as_preset),
+            system=system,
             progressive_context=_progressive_context(args),
             max_steps=args.max_steps,
             soft_turn_seconds=args.soft_turn_seconds,
             response_gate=_response_gate(args, interactive=True),
+            host_context=bool(args.no_project_context),
             meditate=getattr(args, "meditate", False),
             progress_policy=_progress_policy(args),
             tool_names=repl.surface,
@@ -1902,7 +2084,8 @@ def _interactive_loop(args, backend, prior, sid, client=None):
         if result.stopped == "error":
             print(render.red(f"provider error: {render.untrusted(result.error)}"), file=sys.stderr)
         if result.stopped == "unverified":
-            print(render.yellow(render.untrusted(result.error)), file=sys.stderr)
+            print(render.yellow(f"Unverified: {render.untrusted(result.error)}"),
+                  file=sys.stderr, flush=True)
         # Kept on an error too: the turn's tool calls already changed files,
         # and dropping them from the history left the model resuming from
         # before its own work (a 429 mid-turn).
@@ -1917,7 +2100,8 @@ def _interactive_loop(args, backend, prior, sid, client=None):
                 itracer.settle()
             else:
                 print(render.untrusted(result.text))
-            speak_answer(args, result.text, sid)
+            if result.stopped != "unverified":
+                speak_answer(args, result.text, sid)
         if not args.quiet:
             answered_on = agent.chain.current.name
             bits = [answered_on, _plural(len(result.steps), "step"),
@@ -1948,19 +2132,34 @@ def _shell(args, command: str, repl) -> str:
         return render.dim("!<command> runs a shell command in the workspace")
     workspace = os.path.abspath(args.workspace)
     try:
-        done = subprocess.run(command, shell=True, cwd=workspace,
-                              capture_output=True, text=True,
+        # Bash, as the bash tool runs it: the same line means the same thing.
+        done = subprocess.run(shells.bash_argv(command), cwd=workspace,
+                              capture_output=True, text=True, encoding="utf-8",
                               errors="replace", timeout=SHELL_TIMEOUT)
         output = (done.stdout or "") + (done.stderr or "")
         code = done.returncode
     except subprocess.TimeoutExpired:
         output, code = f"timed out after {SHELL_TIMEOUT:.0f}s", 124
-    except OSError as exc:
+    except (OSError, shells.ShellUnavailable) as exc:
         output, code = str(exc), 127
     repl.remember_shell(command, output, code)
     body = output.rstrip() if output.strip() else render.dim("(no output)")
     tail = "" if code == 0 else render.yellow(f"\nexit {code}")
     return body + tail
+
+
+def _resolve_turn_context_file(args) -> None:
+    """Read --turn-context-file into args.turn_context.
+
+    A file for the same reason as --system-file: a caller's per-turn context
+    outgrows the argv ceiling. It frames one prompt, so a session without one
+    (the REPL) refuses it rather than dropping it."""
+    args.turn_context = ""
+    if not getattr(args, "turn_context_file", None):
+        return
+    if args.chat or not args.prompt:
+        raise ValueError("--turn-context-file needs a one-shot prompt")
+    args.turn_context = pathlib.Path(args.turn_context_file).read_text(encoding="utf-8")
 
 
 def _resolve_system_file(args) -> None:
@@ -2090,9 +2289,9 @@ def main(argv: list[str] | None = None) -> int:
     if raw and raw[0] == "update" and all(a.startswith("-") for a in raw[1:]) \
             and (raw[1:] or sys.stdin.isatty()):
         return updatelib.main(raw[1:])
-    # `one recover scan|review|prepare` is a command; any other second word is
+    # Known `one recover` verbs are commands; any other second word is
     # still a prompt (`one recover the deleted file`).
-    if raw and raw[0] == "recover" and len(raw) > 1 and raw[1] in ("scan", "review", "prepare"):
+    if raw and raw[0] == "recover" and len(raw) > 1 and raw[1] in ("scan", "review", "prepare", "checkout"):
         if budget_isolated:
             print("--request-budget-isolated forbids alternate commands", file=sys.stderr)
             return 2
@@ -2152,6 +2351,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         _resolve_system_file(args)
         _prompt_from_stdin(args)
+        _resolve_turn_context_file(args)
         _check_workspace(args.workspace)
     except (ValueError, OSError) as exc:
         print(render.red(str(exc)), file=sys.stderr)
@@ -2159,6 +2359,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.request_budget_sandbox_grant and not args.request_budget_isolated:
         print(render.red("sandbox grant requires isolated request budget"), file=sys.stderr)
+        return 2
+
+    if args.no_tools and (args.chat or not args.prompt or args.request_budget_sandbox_grant):
+        print(render.red("--no-tools requires a headless prompt without a sandbox tool grant"),
+              file=sys.stderr)
+        return 2
+    if args.no_tools and args.phases:
+        print(render.red("--no-tools cannot run subagent phases"), file=sys.stderr)
         return 2
 
     if args.request_budget_isolated:
@@ -2259,11 +2467,17 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         driving = orchestrator
 
+    resolve_options = {"include_local": False} if args.request_budget_isolated else {}
+    if (args.model and driving == args.model and not args.model_id and not args.wire
+            and not args.base_url and not args.require_priced_budget
+            and not args.request_budget_isolated):
+        resolve_options["keep_unavailable_role"] = True
     try:
         backend = config.resolve(name=driving, model=args.model_id,
-                                 base_url=args.base_url, wire=args.wire,
-                                 **({"include_local": False} if args.request_budget_isolated else {}))
+                                 base_url=args.base_url, wire=args.wire, **resolve_options)
     except config.NoBackend as exc:
+        if args.json:
+            return _run_error(args, "backend_resolution", str(exc))
         first = None if args.request_budget_isolated else _first_run()
         if first is None:
             if args.request_budget_isolated:
@@ -2271,12 +2485,30 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         backend = first
     except RuntimeError as exc:
-        print(render.red(str(exc)), file=sys.stderr)
-        return 2
-    if args.model and (refused := presence.refusal(backend)):
-        backend = unavailable.resolve(args, backend, refused)
-        if backend is None:
-            return 2
+        return _run_error(args, "backend_resolution", str(exc))
+    unresolved_role = resolve_options.get("keep_unavailable_role") and not backend.model
+    refused = presence.refusal(backend) if args.model and not unresolved_role else ""
+    if unresolved_role:
+        refused = f"{backend.name} is unavailable: its relay did not provide a model"
+    if refused:
+        try:
+            startup_chain = _declared_startup_chain(args, backend, refused)
+        except providers.ProviderError as exc:
+            return _run_error(args, "provider_error", str(exc))
+        except (ValueError, OSError) as exc:
+            return _run_error(args, "workspace_limits", str(exc))
+        if startup_chain is not None:
+            args._startup_fallback_chain = startup_chain
+            backend = startup_chain.current.backend
+        elif unresolved_role:
+            return _run_error(args, "provider_unavailable", refused)
+        elif ((unavailable.mode(args) != "ask"
+               or restart_wait.await_return(backend, notice=restart_wait.stderr_notice,
+                                             on_poll=_startup_wait_beat(args)) is None)
+              and (refused := presence.refusal(backend))):
+            backend = unavailable.resolve(args, backend, refused)
+            if backend is None:
+                return _run_error(args, "provider_unavailable", refused, reported=True)
 
     try:
         if args.require_priced_budget:
@@ -2309,8 +2541,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.resume:
         want = session.latest_id() if args.resume == "@last" else args.resume
         if not want:
-            print(render.red("no session to resume"), file=sys.stderr)
-            return 2
+            return _run_error(args, "session_not_found", "no session to resume")
         try:
             prior = session.load_messages(want)
             if args.mask is None:
@@ -2323,9 +2554,10 @@ def main(argv: list[str] | None = None) -> int:
                 prior, backend, mode=args.media_route,
                 fallback=args.media_fallback,
                 allow_inline_audio=args.inline_audio)
-        except (FileNotFoundError, ValueError) as exc:
-            print(render.red(str(exc)), file=sys.stderr)
-            return 2
+        except FileNotFoundError as exc:
+            return _run_error(args, "session_not_found", str(exc))
+        except ValueError as exc:
+            return _run_error(args, "session_resume", str(exc))
         sid = want
         # A resume keeps the conversation and NOT the backend - the model is
         # resolved from this command line, so `-r` with no `-m` continues
@@ -2375,8 +2607,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             code = run_once(args, backend, prior, sid)
     except providers.ProviderError as exc:
-        print(render.red(str(exc)), file=sys.stderr)
-        code = 2
+        code = _run_error(args, "provider_error", str(exc))
     except KeyboardInterrupt:
         # Both entry paths handle their own interrupt, so reaching this one
         # means it landed somewhere else - setup, a hook, the MCP handshake.

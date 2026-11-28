@@ -8,14 +8,17 @@ import os
 from pathlib import Path
 import socket
 import subprocess
+import tempfile
 import time
 
 
-def git(repo, *args, check=True):
+def git(repo, *args, check=True, index_file=None):
+    env = {**os.environ, 'GIT_OPTIONAL_LOCKS': '0', 'GIT_TERMINAL_PROMPT': '0'}
+    if index_file is not None:
+        env['GIT_INDEX_FILE'] = str(index_file)
     result = subprocess.run(
         ['git', '-c', 'core.hooksPath=/dev/null', '-C', str(repo), *args],
-        capture_output=True, timeout=120,
-        env={**os.environ, 'GIT_OPTIONAL_LOCKS': '0', 'GIT_TERMINAL_PROMPT': '0'})
+        capture_output=True, timeout=120, env=env)
     if check and result.returncode:
         raise ValueError(f'git {args[0]} failed (exit {result.returncode})')
     return result
@@ -44,7 +47,8 @@ def scan(repo, base='HEAD', lost=False):
     for record in worktrees:
         if not record.startswith('worktree '):
             continue
-        path = record[9:]
+        # Git prints C:/... on Windows; report the path in the native form.
+        path = os.path.normpath(record[9:])
         if not Path(path).exists():
             add('missing_worktree', path, action='locate_or_restore', state='unverified')
             continue
@@ -102,6 +106,55 @@ def prepare(repo, commit, destination, base='HEAD', stash=False):
                 note='a commit selection applies one commit; a branch may require multiple commits')
 
 
+def checkout(repo, destination):
+    """Recover a stopped writer's checkout in a fresh local worktree."""
+    from onecli.checkpoints import CheckpointManager
+
+    for name in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE',
+                 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES'):
+        if name in os.environ:
+            raise ValueError(f'unset {name} to recover a checkout')
+    repo = Path(value(repo, 'rev-parse', '--show-toplevel')).resolve()
+    requested = Path(destination)
+    destination = requested.resolve()
+    if requested.is_symlink() or destination.exists():
+        raise ValueError('destination must not exist')
+    if repo in destination.parents:
+        raise ValueError('destination must be outside the source checkout')
+    base = revision(repo, 'HEAD')
+    manager = CheckpointManager(str(repo), sweep_stale=False)
+    snapshot = manager.create_checkpoint('local recovery')
+    if not snapshot or not snapshot.commit_sha:
+        raise ValueError(manager.last_error or 'could not capture a Git checkpoint')
+    if revision(repo, f'{snapshot.commit_sha}^') != base or revision(repo, 'HEAD') != base:
+        raise ValueError('source HEAD changed during capture; retry once writers are stopped')
+
+    with tempfile.TemporaryDirectory(prefix='one-recover-') as temporary:
+        index = Path(temporary) / 'index'
+        if snapshot.index_snapshot is not None:
+            index.write_bytes(snapshot.index_snapshot)
+            # A split index can reference a file local to the source worktree.
+            git(repo, 'update-index', '--no-split-index', index_file=index)
+        else:
+            git(repo, 'read-tree', '--empty', index_file=index)
+        staged = index.read_bytes()
+
+    try:
+        git(repo, 'worktree', 'add', '--detach', '--no-checkout', str(destination), base)
+        git(destination, 'read-tree', '-m', '-u', '--no-sparse-checkout', snapshot.commit_sha)
+        index = destination / value(destination, 'rev-parse', '--git-path', 'index')
+        # Same filesystem as the destination index, so a crash cannot leave a
+        # partially written index in the recovered worktree.
+        with tempfile.TemporaryDirectory(dir=index.parent) as temporary:
+            staged_index = Path(temporary) / 'index'
+            staged_index.write_bytes(staged)
+            os.replace(staged_index, index)
+    except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError(f'recovery incomplete; check {destination}: {exc}') from exc
+    return dict(repo=str(repo), worktree=str(destination), base=base, state='prepared',
+                integration='not_integrated')
+
+
 def review(report):
     """One tool-free advisory call, using the existing provider discovery and pricing."""
     from onecli import config, providers
@@ -138,10 +191,15 @@ def main(argv=None):
     p.add_argument('destination')
     p.add_argument('--base', default='HEAD')
     p.add_argument('--stash', action='store_true')
+    p = commands.add_parser('checkout')
+    p.add_argument('repo')
+    p.add_argument('destination')
     args = parser.parse_args(argv)
     try:
         if args.command == 'prepare':
             result = prepare(args.repo, args.commit, args.destination, args.base, args.stash)
+        elif args.command == 'checkout':
+            result = checkout(args.repo, args.destination)
         else:
             result = scan(args.repo, args.base, args.lost)
             if args.command == 'review':

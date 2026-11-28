@@ -253,6 +253,7 @@ NEEDS_A_FILE = ('import pathlib, sys\n'
                 'sys.exit(0 if pathlib.Path("out.txt").exists() else 1)\n')
 
 
+@pytest.mark.posix_bash
 def test_oracle_admits_a_task_that_fails_empty_and_passes_solved(tmp_path):
     d = _task_dir(tmp_path, "real", {"prompt": "make out.txt"},
                   check=NEEDS_A_FILE)
@@ -274,6 +275,7 @@ def test_oracle_rejects_a_task_that_passes_before_anything_happens(tmp_path):
     assert "untouched" in result.detail
 
 
+@pytest.mark.posix_bash
 def test_oracle_rejects_a_task_nothing_can_pass(tmp_path):
     d = _task_dir(tmp_path, "unwinnable", {"prompt": "x"},
                   check=NEEDS_A_FILE)
@@ -285,6 +287,7 @@ def test_oracle_rejects_a_task_nothing_can_pass(tmp_path):
     assert "still fails" in result.detail
 
 
+@pytest.mark.posix_bash
 def test_oracle_reports_a_solution_that_errors(tmp_path):
     d = _task_dir(tmp_path, "bad-solve", {"prompt": "x"}, check=NEEDS_A_FILE)
     (d / "solve.sh").write_text("exit 3\n")
@@ -302,6 +305,7 @@ def test_a_task_without_a_solution_is_not_admitted(tmp_path):
     assert not result.has_solution
 
 
+@pytest.mark.posix_bash
 def test_oracle_uses_the_tasks_seed_files(tmp_path):
     check = ('import pathlib, sys\n'
              'sys.exit(0 if pathlib.Path("a.txt").read_text() == "b" else 1)\n')
@@ -312,6 +316,7 @@ def test_oracle_uses_the_tasks_seed_files(tmp_path):
     assert corpus.oracle(task).admitted
 
 
+@pytest.mark.posix_bash
 def test_add_with_verify_keeps_a_proven_task(tmp_path):
     path = corpus.add("proven", "make out.txt", NEEDS_A_FILE,
                       solution="echo hi > out.txt\n", verify=True,
@@ -320,6 +325,7 @@ def test_add_with_verify_keeps_a_proven_task(tmp_path):
     assert [t.name for t in corpus.discover(tmp_path)[0]] == ["proven"]
 
 
+@pytest.mark.posix_bash
 def test_add_with_verify_rolls_back_an_unproven_task(tmp_path):
     with pytest.raises(ValueError, match="unproven"):
         corpus.add("hopeless", "x", NEEDS_A_FILE, solution="true\n",
@@ -328,6 +334,7 @@ def test_add_with_verify_rolls_back_an_unproven_task(tmp_path):
     assert corpus.discover(tmp_path) == ([], [])
 
 
+@pytest.mark.posix_bash
 def test_a_checker_can_import_what_the_agent_wrote(tmp_path):
     """cwd is not an import path, so the workspace must be on PYTHONPATH."""
     check = ('import made, sys\n'

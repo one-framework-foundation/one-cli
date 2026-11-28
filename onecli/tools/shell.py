@@ -22,10 +22,11 @@ from __future__ import annotations
 import os
 import re
 import shlex
-import signal
-import selectors
 import subprocess
+import sys
 import time
+
+from onecli import pipereader, proctree, shells
 
 # Bytes of stdout+stderr kept in memory before the command is killed.
 OUTPUT_CAP = 32 * 1024 * 1024
@@ -85,11 +86,7 @@ def _recursive_grep(command: str) -> bool:
 
 
 def _group_alive(pgid: int) -> bool:
-    try:
-        os.killpg(pgid, 0)
-    except (ProcessLookupError, PermissionError):
-        return False
-    return True
+    return proctree.group_alive(pgid)
 
 
 def _stash_top(workspace: str) -> str | None:
@@ -104,7 +101,10 @@ def _stash_top(workspace: str) -> str | None:
 
 def _member(pgid: int) -> str:
     """One live member of a process group as "pid:start-time", so a reused
-    pgid is never mistaken for the group a command left behind. "" if none."""
+    pgid is never mistaken for the group a command left behind. "" if none.
+    On Windows the command's Job Object stands in for the group."""
+    if sys.platform == "win32":
+        return proctree.job_member(pgid)
     try:
         entries = os.listdir("/proc")
     except OSError:
@@ -124,6 +124,8 @@ def _member(pgid: int) -> str:
 
 
 def _same(member: str) -> bool:
+    if sys.platform == "win32":
+        return proctree.job_same(member)
     pid, _, started = member.partition(":")
     try:
         with open(f"/proc/{pid}/stat") as fh:
@@ -139,11 +141,12 @@ def reap() -> list[str]:
     for pgid, (command, member) in list(_LEFT_RUNNING.items()):
         if member and _same(member):
             try:
-                os.killpg(pgid, signal.SIGTERM)
+                proctree.kill_group(pgid, force=False)
             except ProcessLookupError:
                 pass
             stopped.append(f"pgid {pgid} ({command[:80]})")
         _LEFT_RUNNING.pop(pgid, None)
+        proctree.release(pgid)
     return stopped
 
 
@@ -199,7 +202,8 @@ def _broad_search(command, workspace):
     return False
 
 
-def bash(workspace: str, command: str, timeout: int = 120) -> str:
+def _stash_refusal(workspace: str, command: str) -> str:
+    """Why a stash pop must not run, "" when it may."""
     if _STASH_POP.search(command) and _STASH_PUSH.search(command):
         return ("blocked: this command stashes and pops in one go; if the stash "
                 "saves nothing, the pop restores a stash this session did not make. "
@@ -209,6 +213,23 @@ def bash(workspace: str, command: str, timeout: int = 120) -> str:
                 "(\"No local changes to save\"), so `git stash pop` would restore a "
                 "stash this session did not make. Skip the pop; there is nothing of "
                 "yours to restore.")
+    return ""
+
+
+def _timeout(timeout) -> int | None:
+    try:
+        seconds = float(timeout)
+        if seconds <= 0:
+            raise ValueError("nonpositive timeout")
+        return max(1, int(seconds))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def bash(workspace: str, command: str, timeout: int = 120) -> str:
+    refusal = _stash_refusal(workspace, command)
+    if refusal:
+        return refusal
     if _broad_search(command, workspace):
         return "error: search scope too broad; use grep/glob with a specific project or docs path, then expand only after a miss."
     if _recursive_grep(command):
@@ -217,51 +238,119 @@ def bash(workspace: str, command: str, timeout: int = 120) -> str:
                 "it searches tracked repository contents. Use an explicit "
                 "file path for untracked files or logs. Do not "
                 "scan the whole home directory for a project question.")
-    try:
-        seconds = float(timeout)
-        if seconds <= 0:
-            raise ValueError("nonpositive timeout")
-        timeout = max(1, int(seconds))
-    except (TypeError, ValueError, OverflowError):
+    seconds = _timeout(timeout)
+    if seconds is None:
         return "error: timeout must be a finite positive number"
+    try:
+        argv = shells.bash_argv(command)
+    except shells.ShellUnavailable as exc:
+        return f"error: {exc}. Use the powershell tool instead."
+    return _execute(argv, workspace, command, seconds)
+
+
+def powershell(workspace: str, command: str, timeout: int = 120) -> str:
+    """Run a command in PowerShell (pwsh, else powershell.exe)."""
+    refusal = _stash_refusal(workspace, command)
+    if refusal:
+        return refusal
+    seconds = _timeout(timeout)
+    if seconds is None:
+        return "error: timeout must be a finite positive number"
+    try:
+        argv = shells.powershell_argv(command)
+    except shells.ShellUnavailable as exc:
+        return f"error: {exc}"
+    return _execute(argv, workspace, command, seconds)
+
+
+def _keep(chunks: dict[str, list[bytes]], name: str, data: bytes, kept: int) -> int:
+    """Store data up to OUTPUT_CAP; the new total kept."""
+    data = data[:OUTPUT_CAP - kept]
+    chunks[name].append(data)
+    return kept + len(data)
+
+
+# After the command's own shell has exited, how long the pipes may stay quiet
+# before the call returns and whatever still holds them (`sleep 60 &`, a dev
+# server) is recorded as left running, instead of blocking until it exits.
+DETACH_GRACE = 0.3
+CAPPED, DONE, DETACHED = "capped", "done", "detached"
+
+
+def _read(proc, chunks, deadline, command, timeout, threaded) -> str:
+    """Read both pipes until end of file, the cap, or the leader's exit
+    followed by DETACH_GRACE seconds of quiet. CAPPED, DONE or DETACHED; on
+    DETACHED the pipes are drained and closed in the background, otherwise
+    the caller closes them once the group is stopped."""
+    reader = pipereader.Reader({"stdout": proc.stdout, "stderr": proc.stderr}, threaded)
+    state = CAPPED
+    kept = 0
+    quiet_since = None
+    try:
+        while reader.open:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise subprocess.TimeoutExpired(command, timeout)
+            item = reader.get(min(left, 0.05))
+            if item is not None:
+                quiet_since = None
+                name, data = item
+                if data:
+                    kept = _keep(chunks, name, data, kept)
+                    if kept >= OUTPUT_CAP:
+                        return CAPPED
+                continue
+            if proc.poll() is None:
+                continue
+            now = time.monotonic()
+            if quiet_since is None:
+                quiet_since = now
+            elif now - quiet_since >= DETACH_GRACE:
+                reader.detach()
+                state = DETACHED
+                return state
+        state = DONE
+        return state
+    finally:
+        reader.close(pipes=False)
+
+
+def _read_selected(proc, chunks, deadline, command, timeout) -> str:
+    """`_read` with selectors. POSIX only: Windows select() takes sockets,
+    not pipes (WinError 10038)."""
+    return _read(proc, chunks, deadline, command, timeout, threaded=False)
+
+
+def _read_threaded(proc, chunks, deadline, command, timeout) -> str:
+    """`_read` with one reader thread per pipe, for Windows."""
+    return _read(proc, chunks, deadline, command, timeout, threaded=True)
+
+
+def _read_pipes():
+    return _read_threaded if sys.platform == "win32" else _read_selected
+
+
+def _execute(argv: list[str], workspace: str, command: str, timeout: int) -> str:
     stash_before = _stash_top(workspace) if _STASH_PUSH.search(command) else None
     proc = None
     completed = False
-    capped = False
+    state = ""
+    member = ""
     chunks: dict[str, list[bytes]] = {"stdout": [], "stderr": []}
     try:
         deadline = time.monotonic() + timeout
         proc = subprocess.Popen(
-            ["bash", "-o", "pipefail", "-lc", command],
+            argv,
             cwd=workspace,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            start_new_session=True,
+            **proctree.group_kwargs(),
         )
-        kept = 0
+        proctree.adopt(proc.pid)
         assert proc.stdout is not None and proc.stderr is not None
-        with selectors.DefaultSelector() as sel:
-            sel.register(proc.stdout, selectors.EVENT_READ, "stdout")
-            sel.register(proc.stderr, selectors.EVENT_READ, "stderr")
-            while sel.get_map():
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    raise subprocess.TimeoutExpired(command, timeout)
-                for key, _ in sel.select(timeout=left):
-                    data = os.read(key.fd, 65536)
-                    if not data:
-                        sel.unregister(key.fileobj)
-                        continue
-                    data = data[:OUTPUT_CAP - kept]
-                    chunks[key.data].append(data)
-                    kept += len(data)
-                    if kept >= OUTPUT_CAP:
-                        capped = True
-                        break
-                if capped:
-                    break
-        if not capped:
+        state = _read_pipes()(proc, chunks, deadline, command, timeout)
+        if state != CAPPED:
             proc.wait(timeout=max(0.1, deadline - time.monotonic()))
             completed = True
     except subprocess.TimeoutExpired:
@@ -274,7 +363,7 @@ def bash(workspace: str, command: str, timeout: int = 120) -> str:
             # Reap the group even when the immediate shell already exited.
             if not completed:
                 try:
-                    os.killpg(proc.pid, signal.SIGKILL)
+                    proctree.kill_group(proc.pid)
                 except ProcessLookupError:
                     pass
             # Uninterruptible disk I/O cannot be reaped synchronously. SIGKILL
@@ -283,9 +372,16 @@ def bash(workspace: str, command: str, timeout: int = 120) -> str:
                 proc.wait(timeout=1)
             except subprocess.TimeoutExpired:
                 pass
-            for pipe in (proc.stdout, proc.stderr):
-                if pipe:
-                    pipe.close()
+            # Detached pipes are closed by their drainers.
+            if state != DETACHED:
+                for pipe in (proc.stdout, proc.stderr):
+                    if pipe:
+                        pipe.close()
+            if completed:
+                member = _member(proc.pid)
+            # A tree left running keeps its Job Object until reap() ends it.
+            if not member:
+                proctree.release(proc.pid)
 
     out = "".join(b"".join(chunks[k]).decode(errors="replace") for k in ("stdout", "stderr"))
     # Text-mode pipes used to fold CRLF and bare CR to LF; keep that output.
@@ -296,13 +392,12 @@ def bash(workspace: str, command: str, timeout: int = 120) -> str:
             _EMPTY_STASH.add(workspace)
         else:
             _EMPTY_STASH.discard(workspace)
-    member = _member(proc.pid) if completed and proc is not None else ""
     if member and proc is not None:
         _LEFT_RUNNING[proc.pid] = (command, member)
         out += ("\n[shell] this command left a process running in the background "
                 f"(process group {proc.pid}); it is stopped when the session ends. "
                 "Use job_start for work that should outlive one call.")
-    if capped:
-        return (f"exit {proc.returncode}\n{out}\n... (output exceeded {OUTPUT_CAP} "
-                f"bytes; the command was killed and the rest was not captured)")
-    return f"exit {proc.returncode}\n{out}".rstrip()
+    if state == CAPPED:
+        out += (f"\n... (output exceeded {OUTPUT_CAP} bytes; "
+                "the command was killed and the rest was not captured)")
+    return shells.ShellOutput(f"exit {proc.returncode}\n{out}".rstrip(), proc.returncode)

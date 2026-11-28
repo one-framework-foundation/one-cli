@@ -7,7 +7,9 @@ build/
 dist/
 
 # Locally installed third-party harnesses for the arena - never committed.
+# Both forms: the directory, and the bare symlink a dev tree points at it with.
 .harnesses/
+.harnesses
 scratch/
 logs/
 scratch-out/

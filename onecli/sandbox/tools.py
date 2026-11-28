@@ -5,6 +5,8 @@ import subprocess
 import threading
 from dataclasses import dataclass
 
+from onecli.shells import ShellOutput
+
 from .bounded import run_bounded_shell
 from .shell import SandboxError, _directory
 from .quota import QuotaError
@@ -109,11 +111,12 @@ class SandboxTools:
                 self._closed = True
                 raise
             self._artifacts = dict(result.artifacts)
-            return json.dumps(dict(untrusted=True, mask=g.mask, call=self._used,
+            output = json.dumps(dict(untrusted=True, mask=g.mask, call=self._used,
                 returncode=result.returncode, output=result.output,
                 timed_out=result.timed_out, output_limited=result.output_limited,
                 artifacts={name: {'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
                            for name, data in self._artifacts.items()}), ensure_ascii=True)
+            return ShellOutput(output, result.returncode)
         finally:
             self._lock.release()
 

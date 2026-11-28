@@ -44,6 +44,8 @@ TOOL_NAME_MAP: dict[str, str] = {
     # a guard cannot read a program, so the program is confined instead
     # (codemode.confinement_reason) and its shell calls arrive here singly.
     "job_start": "Bash",
+    # PowerShell runs commands exactly as bash does, so every Bash guard sees it.
+    "powershell": "Bash",
     "read": "Read",
     "write": "Write",
     "edit": "Edit",

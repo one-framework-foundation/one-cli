@@ -8,6 +8,7 @@ something), which is a claim a reader will trust and must therefore be true.
 """
 
 import importlib
+import os
 
 import pytest
 
@@ -56,6 +57,18 @@ def test_truecolor_is_used_when_the_terminal_says_so(monkeypatch):
     assert render.enabled()
     r, g, b = render.SEED["accent"]
     assert f"38;2;{r};{g};{b}" in render.paint("accent", "x")
+
+
+def test_force_color_paints_on_windows_without_a_console_handle(monkeypatch):
+    """Under pytest or a pipe stdout has no console handle, so enable_vt fails.
+    FORCE_COLOR still has to win there, as it does over the tty test."""
+    from onecli import console
+    monkeypatch.setattr(render.sys, "platform", "win32")
+    monkeypatch.setattr(console, "enable_vt", lambda stream: False)
+    _reset(monkeypatch, FORCE_COLOR="1")
+    assert render.enabled()
+    _reset(monkeypatch)
+    assert not render.enabled()
 
 
 def test_a_terminal_without_colorterm_falls_back_to_256(monkeypatch):
@@ -122,11 +135,13 @@ def test_the_banner_never_shears_the_mark_or_drops_a_line(monkeypatch):
 
 def test_width_stays_inside_sane_bounds(monkeypatch):
     _reset(monkeypatch)
+    # A real terminal_size: render.shutil is the shared shutil module, so pytest's
+    # own reporting calls the patched function too and unpacks its result.
     monkeypatch.setattr(render.shutil, "get_terminal_size",
-                        lambda fallback=None: type("S", (), {"columns": 400})())
+                        lambda fallback=None: os.terminal_size((400, 24)))
     assert render.width() == 100
     monkeypatch.setattr(render.shutil, "get_terminal_size",
-                        lambda fallback=None: type("S", (), {"columns": 10})())
+                        lambda fallback=None: os.terminal_size((10, 24)))
     assert render.width() == render.MIN_WIDTH
 
 
@@ -182,7 +197,7 @@ def test_every_token_a_caller_names_actually_exists(monkeypatch):
     root = pathlib.Path(render.__file__).resolve().parent.parent
     used = set()
     for path in list(root.glob("onecli/**/*.py")) + list(root.glob("scripts/*.py")):
-        used |= set(re.findall(r'paint\(\s*["\'](\w+)["\']', path.read_text()))
+        used |= set(re.findall(r'paint\(\s*["\'](\w+)["\']', path.read_text(encoding="utf-8")))
     missing = sorted(used - set(render.SEED))
     assert not missing, f"paint() called with unknown token(s): {missing}"
     assert set(render.SEED) == set(render.SEED_256), "the 256 ramp must mirror the truecolor one"

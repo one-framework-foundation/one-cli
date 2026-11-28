@@ -230,6 +230,8 @@ def test_a_resumed_plan_is_restated_once_before_the_prompt(tmp_path, monkeypatch
     injected = [m for m in first.messages
                 if m.get("role") == "user" and "[plan -" in str(m.get("content"))]
     assert len(injected) == 1 and "resumed session" in injected[0]["content"]
+    # Written for an earlier request: a newer, different request outranks it.
+    assert "The message below comes first" in injected[0]["content"]
     # The plan arrives BEFORE the prompt, so it reads as context the model
     # carries in rather than as the thing being asked for.
     roles = [str(m.get("content")) for m in first.messages]

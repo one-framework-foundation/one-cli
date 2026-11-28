@@ -1,0 +1,3 @@
+# Shipped bytes are hash-pinned (release rights, vendored readers);
+# a CRLF checkout must not change them.
+* text=auto eol=lf

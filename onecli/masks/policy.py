@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 
 READ_TOOLS = frozenset({"read", "ls", "glob", "grep"})
-DEBUG_TOOLS = READ_TOOLS | {"write", "edit", "bash", "code"}
+DEBUG_TOOLS = READ_TOOLS | {"write", "edit", "bash", "powershell", "code"}
 
 
 @dataclass(frozen=True)

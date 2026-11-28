@@ -116,6 +116,19 @@ def test_backslashes_inside_the_line_are_left_alone(monkeypatch):
     assert inputline.read("> ") == r"grep '\d\d' file.txt"
 
 
+def test_a_line_holding_only_ctrl_d_is_end_of_input(monkeypatch):
+    """Windows has no readline, so Ctrl-D arrives as a literal \\x04 line.
+    It used to be sent to the model as a prompt; it has to end the session."""
+    _typed(monkeypatch, ["\x04"])
+    with pytest.raises(EOFError):
+        inputline.read("> ")
+
+
+def test_ctrl_d_inside_text_is_left_alone(monkeypatch):
+    _typed(monkeypatch, ["a\x04b"])
+    assert inputline.read("> ") == "a\x04b"
+
+
 # --- install ---------------------------------------------------------------
 
 
@@ -134,6 +147,29 @@ def test_install_arms_readline_and_survives_a_build_without_it(tree,
 
     monkeypatch.setattr(builtins, "__import__", no_readline)
     assert inputline.install(cmdlib.NAMES, str(tree)) is False
+
+
+def test_the_surface_gets_its_command_menu_without_readline(tree, monkeypatch):
+    """Windows has no readline. The full-screen surface completes and draws
+    the slash menu itself, so it must still get the completer."""
+    import builtins
+    from types import SimpleNamespace
+    from onecli import terminal
+
+    real_import = builtins.__import__
+
+    def no_readline(name, *a, **kw):
+        if name == "readline":
+            raise ImportError("no readline here")
+        return real_import(name, *a, **kw)
+
+    surface = SimpleNamespace(completer=None)
+    monkeypatch.setattr(terminal, "ACTIVE", surface)
+    monkeypatch.setattr(builtins, "__import__", no_readline)
+    assert inputline.install(cmdlib.NAMES, str(tree)) is False
+    assert surface.completer is not None
+    assert surface.completer.menu("/hel")[0][0] == "/help"
+    assert surface.completer.matches("/hel") == ["/help "]
 
 
 # --- prompt measurement ----------------------------------------------------

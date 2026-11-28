@@ -1,6 +1,8 @@
 import pathlib
 import os
 import signal
+import sys
+
 import pytest
 from onecli import terminal, permissions
 from onecli.agent import Agent
@@ -9,7 +11,7 @@ from onecli.providers.base import Turn, ToolCall
 
 def test_double_enter_preserves_order_and_draft(monkeypatch):
     sent=[]
-    monkeypatch.setattr(terminal.os, 'kill', lambda pid,sig: sent.append(sig))
+    monkeypatch.setattr(terminal, 'interrupt_turn', lambda: sent.append(signal.SIGINT))
     ui = terminal.Surface()
     ui.busy = True
     ui.allow_steer = True
@@ -40,7 +42,7 @@ def test_queue_command_is_local_while_busy():
 
 def test_double_enter_does_not_bypass_question_or_execute_command(monkeypatch):
     sent = []
-    monkeypatch.setattr(terminal.os, "kill", lambda *args: sent.append(args))
+    monkeypatch.setattr(terminal, "interrupt_turn", lambda: sent.append(()))
     ui = terminal.Surface()
     ui.busy = True
     ui.allow_steer = True
@@ -91,6 +93,9 @@ def test_identity_and_workspace_instructions_are_loaded(tmp_path):
     assert 'workspace instruction' in context
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason=(
+    "POSIX-only harness: the child interrupts itself with os.kill(SIGINT), which "
+    "Windows turns into TerminateProcess rather than KeyboardInterrupt"))
 def test_real_signal_retains_request_and_steers_in_subprocess(tmp_path):
     import subprocess
     import sys
@@ -155,7 +160,7 @@ def test_prior_tool_id_does_not_mask_interrupted_result(tmp_path,monkeypatch):
 def test_enter_again_steers_after_any_delay(monkeypatch):
     """The banner says 'Enter again to steer' with no deadline; slow SSH must still steer."""
     sent=[]
-    monkeypatch.setattr(terminal.os, 'kill', lambda pid,sig: sent.append(sig))
+    monkeypatch.setattr(terminal, 'interrupt_turn', lambda: sent.append(signal.SIGINT))
     clock=[1000.0]
     monkeypatch.setattr(terminal.time, 'monotonic', lambda: clock[0])
     ui = terminal.Surface()
@@ -168,8 +173,9 @@ def test_enter_again_steers_after_any_delay(monkeypatch):
     assert sent == [signal.SIGINT]
 
 
+@pytest.mark.curses_ui
 def test_esc_stop_does_not_start_the_queued_message(monkeypatch):
-    monkeypatch.setattr(terminal.os, 'kill', lambda *a: None)
+    monkeypatch.setattr(terminal, 'interrupt_turn', lambda: None)
     ui = terminal.Surface()
     ui.busy = ui.allow_steer = True
     ui.draft = 'queued behind the run'
@@ -184,7 +190,7 @@ def test_esc_stop_does_not_start_the_queued_message(monkeypatch):
 
 
 def test_forced_steer_still_runs_the_queue(monkeypatch):
-    monkeypatch.setattr(terminal.os, 'kill', lambda *a: None)
+    monkeypatch.setattr(terminal, 'interrupt_turn', lambda: None)
     ui = terminal.Surface()
     ui.busy = ui.allow_steer = True
     ui.draft = 'steer me'

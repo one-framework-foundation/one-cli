@@ -29,7 +29,6 @@ from __future__ import annotations
 
 import http.client
 import json
-import fcntl
 import math
 import os
 import tempfile
@@ -40,6 +39,8 @@ from typing import Any
 from pathlib import Path
 from contextlib import contextmanager
 from urllib.parse import urlsplit
+
+from onecli import filelock
 
 DEFAULT_STATE_PATH = "~/.config/one-cli/lane_health.json"
 STATE_ENV = "ONE_CLI_LANE_HEALTH"
@@ -134,7 +135,7 @@ def _transaction():
         path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(str(path) + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
         lock = os.fdopen(fd, "a")
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        filelock.lock(lock)
     except OSError:
         if lock is not None:
             lock.close()

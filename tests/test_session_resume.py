@@ -1,6 +1,7 @@
 import json
 import pytest
 from onecli import session, terminal
+from privacy import assert_private
 
 @pytest.fixture(autouse=True)
 def storage(tmp_path, monkeypatch):
@@ -39,7 +40,7 @@ def test_reject_paths_and_missing_rename():
 def test_draft_roundtrip_and_clear():
     session.save_draft('draft', 'hello\nworld')
     assert session.load_draft('draft') == 'hello\nworld'
-    assert session.path_for('draft').with_suffix('.draft.json').stat().st_mode & 0o777 == 0o600
+    assert_private(session.path_for('draft').with_suffix('.draft.json'))
     session.save_draft('draft', '')
     assert session.load_draft('draft') == ''
 
@@ -152,3 +153,112 @@ def test_delta_record_without_cached_prefix_does_not_crash():
     session.append(sid, {'kind': 'messages_delta', 'version': 1, 'start': 0,
                          'messages': [{'role': 'user', 'content': 'hi'}]})
     assert session.path_for(sid).is_file()
+
+
+def _kinds(sid):
+    out = []
+    for line in session.path_for(sid).read_text().splitlines():
+        try:
+            out.append(json.loads(line)['kind'])
+        except ValueError:
+            out.append('partial')
+    return out
+
+
+def _resume_turn(sid, n):
+    """One hosted turn: a fresh process (empty cache) resumes with `-r`."""
+    session._message_cache.clear()
+    messages = session.load_messages(sid)
+    session.append(sid, {'kind': 'metadata', 'workspace': '/project', 'mask': 'off'})
+    messages = messages + [{'role': 'user', 'content': f'ask {n} ' + 'x' * 400},
+                           {'role': 'assistant', 'content': f'answer {n} ' + 'y' * 1600}]
+    session.append(sid, {'kind': 'messages', 'messages': messages})
+    return messages
+
+
+def test_a_resumed_process_saves_a_delta_not_the_whole_history():
+    sid = 'per-turn'
+    session.append(sid, {'kind': 'messages', 'messages': [{'role': 'user', 'content': 'start'}]})
+    grown = []
+    for n in range(30):
+        size = session.path_for(sid).stat().st_size
+        expected = _resume_turn(sid, n)
+        grown.append(session.path_for(sid).stat().st_size - size)
+    kinds = [k for k in _kinds(sid) if k != 'metadata']
+    assert kinds == ['messages'] + ['messages_delta'] * 30
+    assert max(grown) < 2 * min(grown)
+    session._message_cache.clear()
+    assert json.dumps(session.load_messages(sid)) == json.dumps(expected)
+
+
+def test_a_resumed_compaction_still_writes_a_full_snapshot():
+    sid = 'compacted'
+    session.append(sid, {'kind': 'messages', 'messages': [{'role': 'user', 'content': 'start'}]})
+    messages = _resume_turn(sid, 1)
+    session._message_cache.clear()
+    loaded = session.load_messages(sid)
+    compacted = [{'role': 'user', 'content': 'summary of ' + str(len(loaded))}] + loaded[-1:]
+    session.append(sid, {'kind': 'messages', 'messages': compacted})
+    assert _kinds(sid)[-1] == 'messages'
+    session._message_cache.clear()
+    assert session.load_messages(sid) == compacted
+    assert messages != compacted
+
+
+def test_an_external_write_after_resume_forces_a_full_snapshot():
+    sid = 'shared'
+    session.append(sid, {'kind': 'messages', 'messages': [{'role': 'user', 'content': 'start'}]})
+    session._message_cache.clear()
+    loaded = session.load_messages(sid)
+    # Another process saves its own longer transcript to the same session.
+    other = loaded + [{'role': 'assistant', 'content': 'from elsewhere'}]
+    with session.path_for(sid).open('a') as fh:
+        fh.write(json.dumps({'kind': 'messages', 'messages': other}) + '\n')
+    ours = loaded + [{'role': 'assistant', 'content': 'ours'}]
+    session.append(sid, {'kind': 'messages', 'messages': ours})
+    assert _kinds(sid)[-1] == 'messages'
+    session._message_cache.clear()
+    assert session.load_messages(sid) == ours
+
+
+def test_a_file_that_changes_while_read_is_not_remembered(monkeypatch):
+    sid = 'moving'
+    session.append(sid, {'kind': 'messages', 'messages': [{'role': 'user', 'content': 'start'}]})
+    session._message_cache.clear()
+    stamps = iter([(1, 1, 1, 1), (1, 1, 2, 2)])
+    monkeypatch.setattr(session, '_stamp', lambda info: next(stamps))
+    session.load_messages(sid)
+    assert session.path_for(sid) not in session._message_cache
+
+
+def test_mixed_records_replay_to_the_exact_transcript():
+    sid = 'mixed'
+    first = [{'role': 'user', 'content': 'legacy', 'n': 1.5, 'flag': True}]
+    session.path_for(sid).write_text(json.dumps({'kind': 'messages', 'messages': first}) + '\n')
+    expected = first
+    for n in range(3):
+        session._message_cache.clear()
+        expected = session.load_messages(sid) + [{'role': 'assistant', 'content': f'turn {n}'}]
+        session.append(sid, {'kind': 'messages', 'messages': expected})
+        session.append(sid, {'kind': 'todos', 'items': [{'text': f'step {n}'}]})
+    with session.path_for(sid).open('a') as fh:
+        fh.write('{"kind": "messages_delta", "start": 4')  # a process died mid-write
+    session._message_cache.clear()
+    compacted = [{'role': 'user', 'content': 'compacted'}]
+    session.load_messages(sid)
+    session.append(sid, {'kind': 'messages', 'messages': compacted})
+    for n in range(2):
+        session._message_cache.clear()
+        compacted = session.load_messages(sid) + [{'role': 'assistant', 'content': f'after {n}'}]
+        session.append(sid, {'kind': 'messages', 'messages': compacted})
+    assert _kinds(sid).count('messages_delta') == 5
+    session._message_cache.clear()
+    assert json.dumps(session.load_messages(sid)) == json.dumps(compacted)
+    assert session.load_records(sid, 'messages')[-1]['messages'] == compacted
+
+
+def test_search_does_not_fill_the_message_cache():
+    create('listed')
+    session._message_cache.clear()
+    assert session.search('widgets')
+    assert not session._message_cache

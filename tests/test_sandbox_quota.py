@@ -77,3 +77,25 @@ def test_gate_timeout_and_cancel(tmp_path):
     launch.cleanup()
     with pytest.raises(QuotaError):
         launch.authorize()
+
+
+def test_a_loose_existing_control_root_is_refused(tmp_path):
+    controls = tmp_path / 'controls'
+    controls.mkdir(mode=0o755)
+    controls.chmod(0o755)
+    with pytest.raises(QuotaError, match='private'):
+        prepare(['/bin/true'], control_root=controls)
+
+
+def test_the_control_root_check_reads_the_acl_where_there_is_no_uid(tmp_path, monkeypatch):
+    # Windows has no os.getuid; the privacy check must still answer, from the ACL.
+    import os
+    from onecli import secureio
+    controls = tmp_path / 'controls'
+    controls.mkdir()
+    monkeypatch.delattr(os, 'getuid')
+    monkeypatch.setattr(os, 'access', lambda *a, **k: True)
+    monkeypatch.setattr(secureio, '_current_sid', lambda: 'S-1-5-21-1-2-3-1001')
+    monkeypatch.setattr(secureio, '_sddl', lambda path: 'D:P(A;;FA;;;S-1-1-0)')
+    with pytest.raises(QuotaError, match='private'):
+        prepare(['/bin/true'], control_root=controls)

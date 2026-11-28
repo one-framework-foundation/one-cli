@@ -87,6 +87,13 @@ def _depth() -> int:
     term = os.environ.get("TERM", "")
     if term == "dumb":
         return 0
+    if sys.platform == 'win32':
+        # Switch the console to ANSI when there is one. Without a console
+        # handle (a pipe, a captured stream) only an explicit FORCE_COLOR
+        # still paints, the same order as the tty test above.
+        from onecli.console import enable_vt
+        if not enable_vt(sys.stdout) and not forced:
+            return 0
     if os.environ.get("COLORTERM", "") in ("truecolor", "24bit"):
         return 24
     return 8

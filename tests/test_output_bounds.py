@@ -5,8 +5,10 @@ import tracemalloc
 
 from onecli import codemode
 from onecli.tools import fs, shell
+import pytest
 
 
+@pytest.mark.posix_bash
 def test_runaway_shell_output_is_capped_and_killed(tmp_path, monkeypatch):
     monkeypatch.setattr(shell, "OUTPUT_CAP", 64 * 1024)
     t0 = time.monotonic()
@@ -17,6 +19,7 @@ def test_runaway_shell_output_is_capped_and_killed(tmp_path, monkeypatch):
     assert len(out) < 64 * 1024 + 500
 
 
+@pytest.mark.posix_bash
 def test_normal_shell_output_unchanged(tmp_path):
     out = shell.bash(str(tmp_path), "echo hi; echo err >&2; exit 3")
     assert out == "exit 3\nhi\nerr"
@@ -67,6 +70,7 @@ def test_codemode_output_is_capped(tmp_path, monkeypatch):
     assert len(out.output) < 10_200
 
 
+@pytest.mark.posix_bash
 def test_bash_folds_crlf_and_cr_as_before(tmp_path):
     from onecli.tools import shell
     out = shell.bash(str(tmp_path), 'printf "a\\r\\nb\\rc"')

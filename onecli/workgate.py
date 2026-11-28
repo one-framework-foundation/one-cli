@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import fcntl
 import json
 import os
 import sys
@@ -13,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from onecli import secureio
+from onecli import filelock, secureio
 
 BUILTINS: dict[str, Any] = {"experimental-code@1": {"name": "experimental-code", "version": 1, "events": {
     "phase_completed": [
@@ -129,7 +128,7 @@ def _locked(path: Path):
     """Serialise read-modify-write of one record across processes."""
     fd = os.open(path.with_name(path.name + ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        filelock.lock(fd)
         yield
     finally:
         os.close(fd)

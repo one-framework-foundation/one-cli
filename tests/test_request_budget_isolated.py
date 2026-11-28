@@ -72,9 +72,14 @@ def test_context_has_no_probe(tmp_path,monkeypatch):
 
 def test_resolve_disables_network_discovery(monkeypatch):
     seen = []
-    b = config.Backend(
+    backend = config.Backend(
         name="fixture", model="fixture", base_url="https://fixture.invalid/v1"
     )
-    monkeypatch.setattr(config,'discover',lambda include_local=True:seen.append(include_local) or [b])
-    assert config.resolve(name='fixture',include_local=False) is b
-    assert seen == [False]
+
+    def discover(include_local=True, *, unavailable_role=None):
+        seen.append((include_local, unavailable_role))
+        return [backend]
+
+    monkeypatch.setattr(config, "discover", discover)
+    assert config.resolve(name="fixture", include_local=False) is backend
+    assert seen == [(False, None)]

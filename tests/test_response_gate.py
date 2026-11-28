@@ -57,6 +57,15 @@ def test_terminal_decisions_never_call_tools_or_stop_hooks(tmp_path, decision):
     assert not (tmp_path / 'proof.txt').exists()
 
 
+def test_single_fenced_json_assessment_answers_without_tools(tmp_path):
+    fenced = ' \n```json\r\n{"decision":"answer","message":"MAPLE-713"}\r\n```\n'
+    provider = Provider(Turn(text=fenced), write_call())
+    result = Agent(provider, str(tmp_path), response_gate='enforce').run('request')
+    assert result.text == 'MAPLE-713'
+    assert result.tool_calls == 0
+    assert len(provider.requests) == 1
+
+
 def test_rogue_tools_fail_closed_with_bounded_retry(tmp_path):
     provider = Provider(write_call(), write_call(), Turn(text='should never run'))
     result = Agent(provider, str(tmp_path), response_gate='enforce').run('request')
@@ -131,7 +140,11 @@ def test_resolved_graph_reports_each_node_policy(tmp_path):
 
 @pytest.mark.parametrize('text', ['{}', '{"decision":"proceed","message":""}',
     '{"decision":"proceed","message":"ok","decision":"answer"}',
-    '{"decision":"proceed","message":"ok","unexpected":true}'])
+    '{"decision":"proceed","message":"ok","unexpected":true}',
+    '```json\n{"decision":"proceed","message":"ok","decision":"answer"}\n```',
+    'preface\n```json\n{"decision":"proceed","message":"ok"}\n```',
+    '```json\n{"decision":"proceed","message":"ok"}\n```\nafterward',
+    '```json\n{"decision":"proceed","message":"ok"}\n```\n```json\n{}\n```'])
 def test_malformed_control_never_unlocks_tools(tmp_path, text):
     result = Agent(Provider(Turn(text=text), Turn(text=text)), str(tmp_path),
                    response_gate='enforce').run('request')

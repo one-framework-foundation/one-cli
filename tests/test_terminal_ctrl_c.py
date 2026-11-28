@@ -87,12 +87,25 @@ def test_esc_does_not_show_hint():
 
 def test_ctrl_c_during_busy_kills_process_like_before(monkeypatch):
     import os
+    monkeypatch.setattr(terminal.sys, 'platform', 'linux')
     killed = []
     monkeypatch.setattr(os, 'kill', lambda pid, sig: killed.append(sig))
     ui = surface()
     ui.busy = ui.allow_steer = True
     ui.key('\x03')
     assert killed == [2]  # SIGINT
+
+
+def test_windows_busy_ctrl_c_interrupts_main_without_terminating(monkeypatch):
+    monkeypatch.setattr(terminal.sys, 'platform', 'win32')
+    calls = []
+    monkeypatch.setattr(terminal._thread, 'interrupt_main', lambda: calls.append('interrupt'))
+    monkeypatch.setattr(terminal.os, 'kill', lambda *args: calls.append('kill'))
+    ui = surface()
+    ui.busy = ui.allow_steer = True
+    ui.key('\x03')
+    assert calls == ['interrupt']
+    assert ui.stopped_turn
 
 def test_exit_story_is_the_same_in_hint_overlay_footer_and_behaviour():
     window = terminal.Surface.CTRL_C_WINDOW

@@ -2,13 +2,17 @@
 from __future__ import annotations
 from dataclasses import dataclass
 import json
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows: the cgroup sandbox is Linux-only
+    fcntl = None  # type: ignore[assignment]
 from pathlib import Path
 import time
-import stat
 import os
 import subprocess
 import uuid
+
+from onecli import secureio
 
 
 class QuotaError(RuntimeError):
@@ -171,9 +175,11 @@ def prepare(argv: list[str], limits: QuotaLimits | None = None, *, control_root:
     control = Path.home() / '.local/state/onecli-sandbox-controls' if control_root is None else Path(control_root)
     if not control.is_absolute() or control != control.resolve():
         raise QuotaError('control root must be canonical and absolute')
-    control.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = control.stat()
-    if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+    if not control.exists():
+        with secureio.directory(control, create=True, private=True):
+            pass
+    # An existing root is checked, never repaired: a loose one is refused.
+    if not secureio.is_private(control):
         raise QuotaError('control root must be private and caller-owned')
     gate = control / (unit + '.gate')
     fd = os.open(gate, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)

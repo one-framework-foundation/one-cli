@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import math
 import os
 import re
 import urllib.error
@@ -68,10 +69,14 @@ class Backend:
     # reached by a drop-in at all.
     headers: dict = field(default_factory=dict)
     context_window: int | None = None
+    prefill_timeout_s: float | None = None
     # Local metadata, never sent as provider request parameters. The binding
     # prevents --model or an endpoint override inheriting another model's senses.
     capability_binding: tuple[str, str] | None = None
     declared_capabilities: list[str] | None = None
+    # False when the drop-in declares the model cannot drive tools
+    # (ONE_PROVIDER_TOOLS=none): requests then carry no tool schemas at all.
+    tools: bool = True
 
     @property
     def display(self) -> str:
@@ -82,7 +87,7 @@ def _parse_env_file(path: Path) -> dict[str, str]:
     """Read a KEY=VALUE drop-in. Quotes stripped, `export ` tolerated."""
     out: dict[str, str] = {}
     try:
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         import warnings
         warnings.warn(f"Skipping unreadable provider file: {path}", stacklevel=2)
@@ -134,19 +139,41 @@ def validate_backend(backend: Backend) -> Backend:
     return backend
 
 
-def _backend_from_env(path: Path) -> Backend | None:
+# `ONE_PROVIDER_TOOLS=none` (or `off`) is the drop-in's claim that the MODEL
+# cannot drive tools. Offering a small model tool schemas makes it call one on
+# any input - a 1.7B model answered a plain greeting with a web search - and
+# denying the call afterwards is too late, so such a backend is sent no schemas at all and
+# answers in plain chat. Unset is the historical default: tools offered. A host
+# whose one-cli predates the key ignores it, exactly as it ignores any unknown
+# drop-in key.
+TOOLS_OFF = frozenset({"none", "off"})
+
+
+def tools_declared(env: dict[str, str]) -> bool:
+    """False when a drop-in declares its model tool-incapable."""
+    return (env.get("ONE_PROVIDER_TOOLS") or "").strip().lower() not in TOOLS_OFF
+
+
+def _backend_from_env(path: Path, *, keep_unavailable_role: bool = False) -> Backend | None:
     env = _expand_source(_parse_env_file(path))
-    if env.get("ONE_PROVIDER_ROLE"):
+    if _subscription_policy().provider_disabled(path, env):
+        return None
+    role = (env.get("ONE_PROVIDER_ROLE") or "").strip()
+    # A drop-in declares successors by name, so the chain reloads with it.
+    declared = [name.strip() for name in env.get("ONE_PROVIDER_FALLBACK", "").split(",")
+                if name.strip()]
+    keep_unavailable_role = bool(keep_unavailable_role and role and declared)
+    if role:
         # A relay-served role names no model: the relay's /v1/models does, read
         # by the drop-in reader, which also refuses a role file that pins one.
-        lane = _subscription_policy().read(path)
+        lane = _subscription_policy().read(path, keep_unavailable_role=keep_unavailable_role)
         if not lane:
             return None
         env.update({"ONE_PROVIDER_MODEL": lane["model"],
                     "ONE_PROVIDER_LABEL": lane["label"],
                     "ONE_PROVIDER_CONTEXT_WINDOW": str(lane["context_window"] or "")})
-    model = env.get("ONE_PROVIDER_MODEL") or env.get("ANTHROPIC_MODEL")
-    if not model:
+    model = env.get("ONE_PROVIDER_MODEL") or env.get("ANTHROPIC_MODEL") or ""
+    if not model and not keep_unavailable_role:
         return None
 
     anth_url = env.get("ANTHROPIC_BASE_URL")
@@ -186,12 +213,6 @@ def _backend_from_env(path: Path) -> Backend | None:
     modalities = [m.strip().lower()
                   for m in (env.get("ONE_PROVIDER_MODALITIES") or "").split(",")
                   if m.strip()]
-    # `ONE_PROVIDER_FALLBACK=other,third` lets an endpoint declare its own
-    # successors, so the ladder lives next to the thing it describes and
-    # reloads hot with it instead of being retyped on every command line.
-    declared = [n.strip()
-                for n in (env.get("ONE_PROVIDER_FALLBACK") or "").split(",")
-                if n.strip()]
     # `ONE_PROVIDER_HEADERS='{"x-opencode-session":"..."}'` - extra request
     # headers. Same malformed-blob policy as params: a typo loses the headers,
     # never the backend.
@@ -211,6 +232,13 @@ def _backend_from_env(path: Path) -> Backend | None:
             cw = int(raw_cw)
         except ValueError:
             cw = None
+    raw_prefill = env.get("ONE_PROVIDER_PREFILL_TIMEOUT_S", "")
+    try:
+        prefill_timeout_s = float(raw_prefill) if raw_prefill else None
+        if prefill_timeout_s is not None and (not math.isfinite(prefill_timeout_s) or prefill_timeout_s <= 0):
+            prefill_timeout_s = None
+    except ValueError:
+        prefill_timeout_s = None
     return Backend(
         name=path.stem,
         model=model,
@@ -224,8 +252,10 @@ def _backend_from_env(path: Path) -> Backend | None:
         fallback=declared,
         headers=headers,
         context_window=cw,
+        prefill_timeout_s=prefill_timeout_s,
         capability_binding=(base_url.rstrip("/"), model) if modalities else None,
         declared_capabilities=modalities or None,
+        tools=tools_declared(env),
     )
 
 
@@ -274,14 +304,14 @@ def llamacpp_backends(base_url: str = LLAMACPP_DEFAULT,
 
 def provider_dirs() -> list[Path]:
     dirs = [PROVIDER_DIR]
-    for raw in os.environ.get(PROVIDER_DIR_ENV, "").split(":"):
+    for raw in os.environ.get(PROVIDER_DIR_ENV, "").split(os.pathsep):
         raw = raw.strip()
         if raw:
             dirs.append(Path(os.path.expanduser(raw)))
     return dirs
 
 
-def discover(include_local: bool = True) -> list[Backend]:
+def discover(include_local: bool = True, *, unavailable_role: str | None = None) -> list[Backend]:
     """Every backend we can reach right now, drop-ins first."""
     out: list[Backend] = []
     seen: set[str] = set()
@@ -289,7 +319,7 @@ def discover(include_local: bool = True) -> list[Backend]:
         if not directory.is_dir():
             continue
         for path in sorted(directory.glob("*.env")):
-            b = _backend_from_env(path)
+            b = _backend_from_env(path, keep_unavailable_role=path.stem == unavailable_role)
             if b and b.name not in seen:
                 seen.add(b.name)
                 out.append(b)
@@ -338,6 +368,7 @@ def _resolve(
     base_url: str | None = None,
     wire: str | None = None,
     include_local: bool = True,
+    *, keep_unavailable_role: bool = False,
 ) -> Backend:
     """Pick one backend. Explicit flags win; then a name match; then the first
     drop-in; then a local llama-server. Raises rather than silently falling back to a
@@ -366,7 +397,8 @@ def _resolve(
             source="flag",
         )
 
-    found = discover(include_local=include_local)
+    found = discover(include_local=include_local,
+                     unavailable_role=name if keep_unavailable_role else None)
     if not found:
         raise NoBackend(
             "no backend found: no usable drop-in in ~/.one-providers and no "
@@ -378,6 +410,12 @@ def _resolve(
     # names remain explicit selections.
     rank = {n: i for i, n in enumerate(DEFAULT_PREFERRED_BACKENDS)}
     found.sort(key=lambda b: rank.get(b.name, len(rank)))
+    exact = next((b for b in found if b.name == name), None)
+    if exact:
+        if model:
+            exact.model = model
+        return exact
+
     if name and name.lower() in ("deepseek", "deepseek-flash", "flash"):
         preferred = next((b for b in found if b.name in rank), None)
         if preferred is not None:
@@ -464,9 +502,10 @@ def _resolve(
 
 def resolve(name: str | None = None, model: str | None = None,
             base_url: str | None = None, wire: str | None = None,
-            include_local: bool = True) -> Backend:
+            include_local: bool = True, *, keep_unavailable_role: bool = False) -> Backend:
     """Resolve explicit or automatic selection, then validate all overrides."""
-    return validate_backend(_resolve(name, model, base_url, wire, include_local))
+    return validate_backend(_resolve(name, model, base_url, wire, include_local,
+                                     keep_unavailable_role=keep_unavailable_role))
 
 
 # --- context windows and price ------------------------------------------------
@@ -549,7 +588,8 @@ def _longest_match(table: dict, model: str):
     return None
 
 
-def served_context_window(base_url: str, timeout: float = 1.5) -> int | None:
+def served_context_window(base_url: str, timeout: float = 1.5,
+                          model: str = "") -> int | None:
     """The window the SERVER was actually started with, or None.
 
     The table below is a fact about a model; `n_ctx` is a fact about the
@@ -568,6 +608,21 @@ def served_context_window(base_url: str, timeout: float = 1.5) -> int | None:
     for suffix in ("/v1", "/openai"):
         if url.endswith(suffix):
             url = url[: -len(suffix)]
+    return _props_n_ctx(url, timeout) or _models_max_len(url, model, timeout)
+
+
+def _positive_int(raw) -> int | None:
+    if isinstance(raw, bool):
+        return None
+    try:
+        value = int(raw or 0)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def _props_n_ctx(url: str, timeout: float) -> int | None:
+    """llama.cpp: /props default_generation_settings.n_ctx."""
     try:
         with urllib.request.urlopen(url + "/props", timeout=timeout) as resp:
             props = json.loads(resp.read().decode("utf-8", "replace"))
@@ -578,12 +633,32 @@ def served_context_window(base_url: str, timeout: float = 1.5) -> int | None:
     settings = props.get("default_generation_settings")
     if not isinstance(settings, dict):
         return None
-    raw_ctx = settings.get("n_ctx")
+    return _positive_int(settings.get("n_ctx"))
+
+
+def _models_max_len(url: str, model: str, timeout: float) -> int | None:
+    """vLLM and SGLang: /v1/models lists each served model's max_model_len.
+
+    Neither serves /props, so without this an SGLang process started with
+    --context-length 16384 was sized by the model table (262144), never
+    compacted, and every turn whose boot prompt passed 16k came back as a
+    bare HTTP 400. Only the entry for `model` counts; with no model named, a
+    server listing exactly one entry is unambiguous.
+    """
     try:
-        n_ctx = int(raw_ctx or 0)
-    except (TypeError, ValueError):
+        with urllib.request.urlopen(url + "/v1/models", timeout=timeout) as resp:
+            listing = json.loads(resp.read().decode("utf-8", "replace"))
+    except Exception:
         return None
-    return n_ctx if n_ctx > 0 else None
+    entries = listing.get("data") if isinstance(listing, dict) else None
+    if not isinstance(entries, list):
+        return None
+    entries = [e for e in entries if isinstance(e, dict)]
+    if model:
+        entries = [e for e in entries if model in (e.get("id"), e.get("root"))]
+    if len(entries) != 1:
+        return None
+    return _positive_int(entries[0].get("max_model_len"))
 
 
 def served_token_count(base_url: str, messages: list[dict],
@@ -636,12 +711,13 @@ def resolve_context_window(model: str, backend_name: str = "",
 
     Three facts, in order:
     1. what the provider/drop-in explicitly declared (ONE_PROVIDER_CONTEXT_WINDOW)
-    2. what the process in front of us is serving (e.g. llama.cpp /props)
+    2. what the process in front of us is serving (llama.cpp /props, or
+       vLLM/SGLang /v1/models max_model_len)
     3. what the model or provider can address (CONTEXT_WINDOWS table, or default)
     """
     if declared_window and declared_window > 0:
         return declared_window
-    return (served_context_window(base_url) if base_url else None) \
+    return (served_context_window(base_url, model=model) if base_url else None) \
         or context_window_for(model, backend_name)
 
 

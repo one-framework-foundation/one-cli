@@ -41,6 +41,7 @@ def test_a_failed_write_leaves_the_original_file_whole(tmp_path, op):
     assert [p.name for p in tmp_path.iterdir()] == ["big.txt"], "temp file left behind"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no POSIX mode bits to keep")
 def test_edit_and_write_keep_the_file_mode(tmp_path):
     target = tmp_path / "run.sh"
     target.write_text("echo a\n")

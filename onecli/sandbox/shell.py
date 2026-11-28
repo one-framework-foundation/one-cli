@@ -8,13 +8,13 @@ from dataclasses import dataclass
 import math
 import os
 from pathlib import Path
-import selectors
 import shutil
-import signal
 import stat
 import subprocess
 import tempfile
 import time
+
+from onecli import pipereader, proctree, secureio
 
 
 class SandboxError(RuntimeError):
@@ -57,7 +57,7 @@ def _copy(source: Path, dest: Path, byte_limit: int, entry_limit: int) -> None:
                     raise SandboxError('snapshot byte limit exceeded')
                 # No symlink traversal on final component; concurrent host mutation
                 # of parent directories is outside this host-owned API contract.
-                fd = os.open(item, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                fd = os.open(item, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
                 with os.fdopen(fd, 'rb') as inp:
                     opened = os.fstat(inp.fileno())
                     if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
@@ -163,7 +163,7 @@ def _launch(stage, workspace, command, timeout_seconds, max_output_bytes) -> San
     try:
         process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, env={}, close_fds=True,
-                                   start_new_session=True)
+                                   **proctree.group_kwargs())
     except OSError as exc:
         raise SandboxError('sandbox launch failed') from exc
     stdout = process.stdout
@@ -173,42 +173,39 @@ def _launch(stage, workspace, command, timeout_seconds, max_output_bytes) -> San
     deadline = time.monotonic() + timeout_seconds
     def kill():
         try:
-            os.killpg(process.pid, signal.SIGKILL)
+            proctree.kill_group(process.pid)
         except ProcessLookupError:
             pass
-    with selectors.DefaultSelector() as poll:
-        poll.register(stdout, selectors.EVENT_READ)
-        try:
-            while poll.get_map():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    timed_out = True
-                    kill()
-                    break
-                for key, _ in poll.select(min(remaining, 0.1)):
-                    chunk = os.read(stdout.fileno(), 65536)
-                    if not chunk:
-                        poll.unregister(key.fileobj)
-                        continue
-                    room = max_output_bytes - len(data)
-                    data.extend(chunk[:room])
-                    if len(chunk) > room:
-                        output_limited = True
-                        kill()
-                        break
-                if output_limited:
-                    break
-            # stdout may be closed before a command exits.
-            try:
-                process.wait(timeout=max(0.001, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
+    # Thread-backed on Windows, where select() refuses pipes (WinError 10038).
+    reader = pipereader.Reader({'stdout': stdout})
+    try:
+        while reader.open:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 timed_out = True
                 kill()
-                process.wait()
-        finally:
+                break
+            item = reader.get(min(remaining, 0.1))
+            if item is None or not item[1]:
+                continue
+            chunk = item[1]
+            room = max_output_bytes - len(data)
+            data.extend(chunk[:room])
+            if len(chunk) > room:
+                output_limited = True
+                kill()
+                break
+        # stdout may be closed before a command exits.
+        try:
+            process.wait(timeout=max(0.001, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            timed_out = True
             kill()
             process.wait()
-            stdout.close()
+    finally:
+        kill()
+        process.wait()
+        reader.close()
     return SandboxResult(process.returncode, data.decode('utf-8', errors='replace'), workspace,
                          timed_out, output_limited)
 
@@ -230,16 +227,11 @@ def read_artifact(result: SandboxResult, relative_path: str, *, max_bytes: int =
     if any(part in ('', '.', '..') for part in parts):
         raise SandboxError('artifact path must be a nonempty relative path')
     workspace = _directory(result.workspace)
-    # Traverse from /, rejecting symlinks in every root component as well.
-    current = os.open('/', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    # secureio walks from the root, rejecting symlinks in every component.
     try:
-        for part in (*workspace.parts[1:], *parts[:-1]):
-            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                            dir_fd=current)
-            os.close(current)
-            current = child
-        file_fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
-                          dir_fd=current)
+        with secureio.directory(workspace.joinpath(*parts[:-1])) as parent:
+            file_fd = secureio.open_in(parent, parts[-1], os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0)
+                                       | getattr(os, 'O_CLOEXEC', 0))
         with os.fdopen(file_fd, 'rb') as artifact:
             info = os.fstat(artifact.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
@@ -252,5 +244,3 @@ def read_artifact(result: SandboxResult, relative_path: str, *, max_bytes: int =
             return data
     except OSError as exc:
         raise SandboxError('artifact unavailable or unsafe') from exc
-    finally:
-        os.close(current)

@@ -8,10 +8,18 @@ and a regression shows up as a diff instead of as a flake.
 from __future__ import annotations
 
 import json
+import shlex
+import sys
+from pathlib import Path
 
 from onecli import tools as toolkit
 from onecli.agent import Agent
 from onecli.providers.base import ProviderError, ToolCall, Turn
+import pytest
+
+# The interpreter running the tests, for bash to call: on Windows a bare
+# python3 in Git Bash can be the Microsoft Store stub (exit 49).
+PYTHON = shlex.quote(Path(sys.executable).as_posix())
 
 
 class ScriptedProvider:
@@ -265,17 +273,20 @@ def test_read_numbers_lines_and_marks_truncation(tmp_path):
     assert "40 more lines" in out
 
 
+@pytest.mark.posix_bash
 def test_bash_output_is_bounded_by_the_room_left_in_the_window(tmp_path):
-    out = toolkit.run("bash", {"command": "python3 -c \"print('x'*80000)\""},
+    out = toolkit.run("bash", {"command": PYTHON + " -c \"print('x'*80000)\""},
                       str(tmp_path), room=20_000)
     assert "bytes of output dropped" in out
     assert len(out) < 40_000
 
 
+@pytest.mark.posix_bash
 def test_bash_reports_the_exit_code(tmp_path):
     assert toolkit.run("bash", {"command": "exit 3"}, str(tmp_path)).startswith("exit 3")
 
 
+@pytest.mark.posix_bash
 def test_bash_timeout_is_named_not_hung(tmp_path):
     out = toolkit.run("bash", {"command": "sleep 5", "timeout": 1}, str(tmp_path))
     assert "timed out after 1s" in out
@@ -421,7 +432,10 @@ def test_the_tool_loop_has_no_step_limit_unless_one_is_set(tmp_path):
                                        arguments={"path": f"f{i}.txt"})])
              for i in range(40)]
     provider = ScriptedProvider(calls + [Turn(text="all forty read")])
-    result = Agent(provider, str(tmp_path)).run("read them all")
+    # Isolate the absence of a step cap from the independent discovery gate.
+    from onecli.loopguard import LoopGuard
+    result = Agent(provider, str(tmp_path),
+                   loop_guard=LoopGuard(discovery_limit=0)).run("read them all")
     assert result.stopped == "answered"
     assert result.tool_calls == 40
 

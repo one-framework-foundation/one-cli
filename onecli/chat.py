@@ -33,15 +33,13 @@ import os
 import pathlib
 import queue
 import re
-import select
-import shutil
 import subprocess
 import sys
 import threading
 import time
 from typing import Any
 
-from onecli import __version__, config, presence, providers, render, session, tui, unavailable
+from onecli import __version__, config, inputline, lineread, presence, providers, render, session, shells, tui, unavailable
 from onecli.context import CostMeter, last_exchange_start, usage_tokens
 from onecli.providers.base import ProviderError
 
@@ -191,14 +189,15 @@ class InputLane:
     def _loop(self) -> None:
         while not self._stop.is_set():
             try:
-                if hasattr(select, "select") and hasattr(self.stream, "fileno"):
+                if hasattr(self.stream, "fileno"):
                     try:
-                        r, _, _ = select.select([self.stream], [], [], 0.1)
-                        if not r:
-                            continue
+                        line = lineread.readline(self.stream, 0.1)
                     except (ValueError, OSError):
                         break
-                line = self.stream.readline()
+                    if line is None:
+                        continue
+                else:
+                    line = self.stream.readline()
                 if not line:
                     break
                 text = line.strip()
@@ -484,11 +483,13 @@ class Chat:
         history = self.history()
 
         state = {"ttft": 0.0, "printed": False}
-        started = time.monotonic()
+        # perf_counter, not monotonic: on Windows monotonic ticks every ~16 ms,
+        # so a fast reply timed as 0.0s and the footer lost its tok/s.
+        started = time.perf_counter()
 
         def on_delta(kind: str, chunk: str) -> None:
             if not state["ttft"]:
-                state["ttft"] = time.monotonic() - started
+                state["ttft"] = time.perf_counter() - started
             if kind == "thinking" and not self.thinking:
                 return
             if not echo:
@@ -513,9 +514,9 @@ class Chat:
             raise
         except ProviderError as exc:
             self.messages.pop()
-            return {"error": str(exc), "seconds": time.monotonic() - started}
+            return {"error": str(exc), "seconds": time.perf_counter() - started}
 
-        elapsed = time.monotonic() - started
+        elapsed = time.perf_counter() - started
         text_out = turn.text or ""
         if state["printed"]:
             self.out.write("\n")
@@ -890,21 +891,12 @@ def _copy(chat: Chat, arg: str):
         return
     from onecli import terminal
     text = chat.last_answer
-    # The terminal's own clipboard (OSC 52) works across remote logins and
-    # tmux; a local tool is only the fallback when there is no live session.
-    if terminal.ACTIVE is not None and terminal.ACTIVE.clipboard(text):
-        _say(chat, render.dim(f"copied {len(text)} chars via the terminal"))
+    surface = terminal.ACTIVE
+    copied = surface.clipboard(text) if surface is not None else terminal.copy_local_clipboard(text.encode())
+    if copied:
+        _say(chat, render.dim(f"copied {len(text)} chars"))
         return
-    for tool in (["wl-copy"], ["xclip", "-selection", "clipboard"], ["pbcopy"]):
-        if shutil.which(tool[0]):
-            try:
-                subprocess.run(tool, input=text.encode(), check=True)
-            except (OSError, subprocess.SubprocessError) as exc:
-                _say(chat, render.red(f"{tool[0]}: {exc}"))
-                return
-            _say(chat, render.dim(f"copied {len(text)} chars"))
-            return
-    _say(chat, render.red("no clipboard tool (wl-copy, xclip, pbcopy)"))
+    _say(chat, render.red("clipboard unavailable"))
 
 
 @command("save", "/save [path]", "Write the conversation as markdown.")
@@ -1561,14 +1553,17 @@ def shell(chat: Chat, line: str) -> None:
         return
     try:
         # errors="replace": a command printing non-UTF-8 bytes is output to
-        # show, not a reason to end the session.
-        proc = subprocess.run(cmd, shell=True, capture_output=True, text=True,
-                              errors="replace", timeout=120, cwd=chat.workspace or os.getcwd())
-    except (OSError, subprocess.SubprocessError) as exc:
+        # show, not a reason to end the session. Bash, as the bash tool runs
+        # it, so a line behaves the same here as in the model's hands.
+        proc = subprocess.run(shells.bash_argv(cmd), capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=120, cwd=chat.workspace or os.getcwd())
+    except (OSError, subprocess.SubprocessError, shells.ShellUnavailable) as exc:
         _say(chat, render.red(f"{cmd}: {exc}"))
         return
-    body = (proc.stdout or "") + (proc.stderr or "")
-    print(render.untrusted(body.rstrip()), file=chat.err)
+    # Stripped for the model too: a coloured prompt or a login banner is
+    # terminal control, not output to ask about.
+    body = render.untrusted((proc.stdout or "") + (proc.stderr or ""))
+    print(body.rstrip(), file=chat.err)
     chat.staged.append(f"--- $ {cmd} ---\n{body}\n--- end ---")
     _say(chat, render.dim(f"staged {len(body)} chars of output"))
 
@@ -1590,6 +1585,9 @@ def _rl_prompt(text: str) -> str:
 
 
 def _setup_readline(chat: Chat):
+    # Windows has no stdlib readline; the terminal UI owns line editing there.
+    if sys.platform == "win32":
+        return None
     try:
         import readline
     except ImportError:
@@ -1679,7 +1677,7 @@ def repl(chat: Chat, quiet: bool = False) -> int:
             if active_bg:
                 mark = render.paint("live", f"[{active_bg} bg] ") + mark
             try:
-                line = input(_rl_prompt(mark))
+                line = inputline.entry(_rl_prompt(mark))
             except EOFError:
                 print(file=chat.err)
                 break
@@ -1848,7 +1846,8 @@ def agent_turn(chat: Chat, prompt: str, echo: bool = True) -> dict:
         chat.out.flush()
     if echo and result.error and not result.text:
         _say(chat, render.yellow(render.untrusted(result.error)))
-    elif echo and result.stopped in ("budget", "budget_input", "budget_usd", "truncated") and result.error:
+    elif echo and result.stopped in ("budget", "budget_input", "budget_usd", "truncated",
+                                        "denied") and result.error:
         _say(chat, render.yellow(render.untrusted(result.error)))
     session.append(chat.sid, {"kind": "messages", "messages": chat.messages})
     # The agent reports its spend as the meter's dict, not a float. Folded into

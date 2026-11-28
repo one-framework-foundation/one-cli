@@ -51,6 +51,7 @@ def test_project_commands_require_trust(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize('ancestor', [False, True])
+@pytest.mark.symlink
 def test_command_file_symlinks_are_not_read(tmp_path, ancestor):
     secret = tmp_path / 'secret.md'
     secret.write_text('private credential')

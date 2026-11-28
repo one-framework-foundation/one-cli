@@ -234,7 +234,7 @@ def test_session_round_trip_keeps_the_reference_and_re_reads_the_file(
 
     raw = session.path_for(sid).read_text()
     assert "base64" not in raw
-    assert png in raw
+    assert json.dumps(png)[1:-1] in raw  # escaped as JSON, as on Windows
 
     restored = session.load_messages(sid)
     assert restored[0]["content"] == content

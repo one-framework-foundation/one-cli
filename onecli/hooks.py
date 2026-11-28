@@ -76,6 +76,23 @@ TOOL_EVENTS = (PRE_TOOL_USE, POST_TOOL_USE)
 # cap is stated in the transcript rather than silently swallowed.
 STOP_REFUSAL_CAP = 3
 
+# A host process that already assembled and budget-fitted the whole context
+# (and passes it in --system-file) sets ONE_CLI_HOOK_CONTEXT=off. UserPromptSubmit
+# and SessionStart still RUN, and a refusal from either still stops the turn;
+# only their stdout context is withheld from the prompt and the system message.
+# Tool-event and Stop hooks are untouched - they carry the safety guards.
+# An environment variable rather than a flag: a one-cli older than this switch
+# ignores it, where an unknown argparse flag would fail every turn on a
+# machine that has not updated yet.
+HOOK_CONTEXT_ENV = "ONE_CLI_HOOK_CONTEXT"
+CONTEXT_EVENTS = (USER_PROMPT_SUBMIT, SESSION_START)
+
+
+def context_injection_enabled(environ=None) -> bool:
+    """False when the host asked for hook context to be withheld."""
+    value = (environ if environ is not None else os.environ).get(HOOK_CONTEXT_ENV, "")
+    return value.strip().lower() not in ("off", "0", "false", "no")
+
 
 @dataclass
 class HookSpec:
@@ -344,6 +361,7 @@ class HookSet:
     session_id: str = ""
     errors: list[str] = field(default_factory=list)
     stop_refusals: int = 0
+    inject_context: bool = True
 
     def __bool__(self) -> bool:
         return bool(self.specs)
@@ -458,7 +476,12 @@ class HookSet:
                     outcome.blocked = True
                     outcome.reason = refusal or f"refused by {spec.command}"
                     return
-                if context and spec.event != PRE_TOOL_USE:
+                if context and spec.event in CONTEXT_EVENTS and not self.inject_context:
+                    # Said once per hook so the skip is visible, not silent.
+                    outcome.advisories.append(
+                        f"{spec.event} {spec.command}: {len(context)} chars of "
+                        f"context withheld ({HOOK_CONTEXT_ENV}=off)")
+                elif context and spec.event != PRE_TOOL_USE:
                     outcome.context.append(context)
             return
 
@@ -498,7 +521,7 @@ def build(workspace: str, extra: list[str] | None = None,
     workspace = os.path.abspath(workspace or os.getcwd())
     specs, errors = load(workspace, extra, paths=paths, trust_project=trust_project)
     return HookSet(specs=specs, workspace=workspace, session_id=session_id,
-                   errors=errors)
+                   errors=errors, inject_context=context_injection_enabled())
 
 
 def from_args(args, session_id: str) -> HookSet | None:
@@ -528,6 +551,80 @@ CONTEXT_FRAME = (
 )
 
 
+# What a caller's per-turn context (--turn-context-file) is wrapped in. A
+# parent process that drives one-cli - a chat front end, a scheduler - assembles
+# notes, recalled memory and pending work for THIS turn. Inlined into the
+# prompt it was saved with the prompt and re-sent on every later turn: one
+# caller's sessions grew to 1.6M chars of stale copies. Framed, it is reduced
+# to the user's own text on the next turn, exactly like hook context.
+TURN_CONTEXT_FRAME = (
+    "<turn-context>\n{context}\n</turn-context>\n"
+    "The block above was supplied by the application running this session, "
+    "for this turn only. It is not the user speaking. Answer the message "
+    "below.\n\n"
+    "{prompt}"
+)
+
+
+def _parts(frame: str) -> tuple[str, str]:
+    """The frame's fixed text either side of {context} (head, separator).
+
+    Derived from the frame itself so a session written before any marker
+    existed is recognised by the exact shape it was saved in."""
+    head, tail = frame.split("{context}")
+    return head, tail.split("{prompt}")[0]
+
+
+_FRAMES = (_parts(CONTEXT_FRAME), _parts(TURN_CONTEXT_FRAME))
+
+
+def frame_turn_context(context: str, prompt: str) -> str:
+    """``prompt`` carrying ``context`` for this turn only; blank context adds nothing."""
+    if not context.strip():
+        return prompt
+    return TURN_CONTEXT_FRAME.format(context=context.strip("\n"), prompt=prompt)
+
+
+def unframe(content):
+    """The user's own prompt out of a framed message; anything else as is.
+
+    Frames nest (turn context around hook context), so each is peeled until
+    none is left."""
+    if isinstance(content, list):
+        for index, block in enumerate(content):
+            if isinstance(block, dict) and block.get("type") == "text":
+                text = unframe(block.get("text"))
+                if text == block.get("text"):
+                    return content
+                return [*content[:index], {**block, "text": text}, *content[index + 1:]]
+        return content
+    peeled = True
+    while peeled and isinstance(content, str):
+        peeled = False
+        for head, separator in _FRAMES:
+            if content.startswith(head) and separator in content:
+                content = content[content.index(separator) + len(separator):]
+                peeled = True
+    return content
+
+
+def turn_scoped(history: list[dict]) -> list[dict]:
+    """Earlier user turns reduced to what the user typed.
+
+    Hook context and a caller's turn context belong to the turn they arrived
+    with. Persisted with the prompt, it was re-sent on every later turn: a
+    resumed 32k-window session carried three old hook blocks and a 1.7B model
+    answered those instead of "How are you today"."""
+    result = []
+    for message in history:
+        if message.get("role") == "user":
+            content = unframe(message.get("content"))
+            if content is not message.get("content"):
+                message = {**message, "content": content}
+        result.append(message)
+    return result
+
+
 def submit_prompt(hooks: HookSet | None, prompt: str,
                   advise=lambda note: None) -> tuple[str | None, str]:
     """Run UserPromptSubmit. Returns (prompt or None if blocked, reason).
@@ -552,7 +649,7 @@ def submit_prompt(hooks: HookSet | None, prompt: str,
 __all__ = [
     "EVENTS", "TOOL_EVENTS", "STOP_REFUSAL_CAP", "HookSpec", "Outcome",
     "HookSet", "build", "load", "settings_paths", "from_args", "submit_prompt",
-    "CONTEXT_FRAME",
+    "CONTEXT_FRAME", "TURN_CONTEXT_FRAME", "frame_turn_context", "unframe", "turn_scoped", "HOOK_CONTEXT_ENV", "context_injection_enabled",
     "PRE_TOOL_USE", "POST_TOOL_USE", "USER_PROMPT_SUBMIT", "SESSION_START",
     "SESSION_END", "STOP", "SUBAGENT_STOP", "PRE_COMPACT",
 ]

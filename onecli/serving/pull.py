@@ -12,6 +12,7 @@ import hashlib
 import http.client
 import os
 import shutil
+import subprocess
 import time
 import urllib.error
 import urllib.request
@@ -150,8 +151,8 @@ def fetch(url: str, dest: Path, size: int = 0, sha256: str = "",
 
 
 def free_bytes(root: Path) -> int:
-    st = os.statvfs(root)
-    return st.f_bavail * st.f_frsize
+    # disk_usage, not statvfs: Windows has no statvfs.
+    return shutil.disk_usage(root).free
 
 
 def plan(model: Model, root: Path | None = None,
@@ -205,7 +206,8 @@ def remove(model: Model, root: Path | None = None) -> list[Path]:
         if p.is_file():
             trash = shutil.which("trash")
             if trash:
-                status = os.spawnvp(os.P_WAIT, trash, [trash, str(p)])
+                # subprocess, not os.spawnvp: Windows has no spawnvp.
+                status = subprocess.run([trash, str(p)], stdin=subprocess.DEVNULL).returncode
                 if status != 0 or p.exists():
                     raise PullError(f"trash failed to remove {p} (exit {status})")
             else:

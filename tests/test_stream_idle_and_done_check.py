@@ -47,6 +47,31 @@ def test_a_keepalive_only_stream_is_abandoned_at_the_content_limit():
     assert is_transient(err.value)
 
 
+def test_a_steadily_producing_stream_is_abandoned_at_the_total_cap():
+    """A stream that keeps emitting content frames never trips the idle or
+    content limit - each frame resets both - so only the total wall-clock cap
+    can stop a model that produces tokens without ever finishing."""
+    clock = Clock()
+    # A content frame every 60s, well inside the 600s content limit, but the
+    # run passes the 1800s total cap after ~30 frames.
+    script = [(60, _chunk(content="tok"))] * 40
+    with pytest.raises(StreamIdle, match="over budget") as err:
+        list(base.sse_payloads(_lines(clock, script), idle_seconds=120,
+                               content_seconds=600, total_seconds=1800,
+                               clock=clock))
+    assert err.value.no_retry is True
+
+
+def test_the_total_cap_leaves_a_normal_length_stream_untouched():
+    clock = Clock()
+    script = ([(60, _chunk(content="tok"))] * 10
+              + [(1, _chunk(content="done")), (0, "data: [DONE]")])
+    frames = list(base.sse_payloads(_lines(clock, script), idle_seconds=120,
+                                    content_seconds=600, total_seconds=1800,
+                                    clock=clock))
+    assert len(frames) == 11
+
+
 def test_thinking_frames_and_pings_keep_a_long_stream_alive():
     """A reasoning model may think for minutes without a text frame."""
     clock = Clock()

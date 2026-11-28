@@ -20,7 +20,6 @@ loaded and the new version activates on the next start.
 from __future__ import annotations
 
 import argparse
-import fcntl
 import http.client
 import json
 import os
@@ -34,7 +33,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from onecli import __version__, render, secureio
+from onecli import __version__, filelock, render, secureio
 
 DIST = "one-core-cli"
 PYPI_URL = f"https://pypi.org/pypi/{DIST}/json"
@@ -190,7 +189,7 @@ def _startup(now: float | None, out) -> threading.Thread | None:
     now = time.time() if now is None else now
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     with (STATE_DIR / "update-check.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        filelock.lock(lock)
         state = _read_json(CACHE)
         latest = normalize(state.get("latest"))
         if is_newer(latest) and now - _stamp(state, "notified_at") >= INTERVAL:

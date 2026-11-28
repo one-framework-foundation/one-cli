@@ -66,6 +66,7 @@ def test_a_path_outside_the_workspace_is_refused(ws):
     assert mentions.resolve("/etc/passwd", str(ws)) is None
 
 
+@pytest.mark.symlink
 def test_a_symlink_pointing_out_of_the_workspace_is_refused(ws, tmp_path):
     """Containment is checked on the real path, so a symlink is the same
     escape as `../` and is refused the same way."""

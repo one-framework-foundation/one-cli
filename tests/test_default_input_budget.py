@@ -32,7 +32,9 @@ def test_long_healthy_tool_loop_finishes_without_implicit_budget(tmp_path, monke
     settings.pop('chain')
     provider = Replay([(86000, 81000)] * 40)
     (tmp_path / 'small.txt').write_text('evidence\n')
-    result = Agent(provider, str(tmp_path), max_steps=45, **settings).run('inspect')
+    from onecli.loopguard import LoopGuard
+    result = Agent(provider, str(tmp_path), max_steps=45,
+                   loop_guard=LoopGuard(discovery_limit=0), **settings).run('inspect')
     assert result.stopped == 'answered', result.error
     assert result.tool_calls == 40
     assert result.cost['metered_input_tokens'] > 400000

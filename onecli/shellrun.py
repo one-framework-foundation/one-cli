@@ -1,9 +1,10 @@
 """Shell commands with a timeout that stops the whole process tree."""
 from __future__ import annotations
 
-import os
-import signal
 import subprocess
+import sys
+
+from onecli import proctree, shells
 
 
 def run_shell(command: str, *, timeout: float, cwd: str | None = None,
@@ -19,10 +20,11 @@ def run_shell(command: str, *, timeout: float, cwd: str | None = None,
     command reads /dev/null, and its own session has no controlling terminal.
     Commands a person typed at the prompt keep their terminal and do not use this.
     """
+    argv, shell = _argv(command)
     proc = subprocess.Popen(
-        command, shell=True, cwd=cwd, text=True, errors="replace",
+        argv, shell=shell, cwd=cwd, text=True, encoding="utf-8", errors="replace",
         stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, **proctree.group_kwargs(),
     )
     completed = False
     try:
@@ -31,7 +33,7 @@ def run_shell(command: str, *, timeout: float, cwd: str | None = None,
     finally:
         if not completed:
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
+                proctree.kill_group(proc.pid)
             except ProcessLookupError:
                 pass
             try:
@@ -42,3 +44,17 @@ def run_shell(command: str, *, timeout: float, cwd: str | None = None,
                 if pipe:
                     pipe.close()
     return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
+
+
+def _argv(command: str) -> tuple[str | list[str], bool]:
+    """Popen's command and shell flag. Hooks, guards and done-checks are
+    written for a POSIX shell (`...; exit 2`). On Windows shell=True would hand
+    them to cmd.exe, which reads `;` as text, so `exit 2` never runs and a
+    refusing hook exits 0. There they run in the same non-WSL bash as the bash
+    tool; with none, the command cannot run (OSError), which fails closed."""
+    if sys.platform != "win32":
+        return command, True
+    try:
+        return [shells.bash_path(), "-c", command], False
+    except shells.ShellUnavailable as exc:
+        raise OSError(str(exc)) from exc

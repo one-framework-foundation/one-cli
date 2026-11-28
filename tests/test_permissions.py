@@ -76,6 +76,7 @@ def test_star_star_matches_zero_directories():
 
 def test_home_anchored_clause(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     rule = permissions.Rule.parse("Read(~/notes/**)")
     assert rule.matches("read", {"path": str(tmp_path / "notes" / "a.md")}, WS)
     assert not rule.matches("read", {"path": "/elsewhere/a.md"}, WS)
@@ -363,7 +364,8 @@ def test_a_read_outside_the_roots_is_refused_and_names_the_path(tmp_path):
         roots=permissions.build_roots(str(ws), [str(extra)]), workspace=str(ws))
     verdict = g.check("read", {"path": "/etc/passwd"}, False)
     assert not verdict.allowed
-    assert "/etc/passwd" in verdict.reason
+    # Named as resolved: C:\etc\passwd on Windows.
+    assert os.path.abspath("/etc/passwd") in verdict.reason
     assert str(ws) in verdict.reason and str(extra) in verdict.reason
     assert verdict.source == "roots"
 
@@ -460,3 +462,27 @@ def test_context_dedup_preserves_partially_matching_rules(tmp_path):
     (ws / 'AGENTS.md').write_text('Shared rule\nAdditional mandatory rule')
     out = permissions.compose_system('Shared rule', str(ws), home=str(home))
     assert 'Additional mandatory rule' in out
+
+
+def test_windows_separators_keep_star_star_and_star_semantics(monkeypatch):
+    # On Windows `_anchor` yields `\`-separated patterns and realpath yields
+    # `\`-separated targets; the glob grammar only knows `/`. Unnormalized, the
+    # deny rule Read(src/**/config.py) let src/config.py through (fail-open).
+    monkeypatch.setattr(permissions, "_SEP", "\\")
+    deny = r"C:\ws\src\**\config.py"
+    assert permissions._path_matches(deny, r"C:\ws\src\config.py")
+    assert permissions._path_matches(deny, r"C:\ws\src\a\b\config.py")
+    assert not permissions._path_matches(deny, r"C:\ws\src\notconfig.py")
+    assert permissions._path_matches(r"C:\ws\src\*.py", r"C:\ws\src\a.py")
+    assert not permissions._path_matches(r"C:\ws\src\*.py", r"C:\ws\src\deep\a.py")
+
+
+def test_a_nul_byte_is_refused_when_realpath_does_not_raise(tmp_path, monkeypatch):
+    # Windows realpath accepts "a\x00b"; the guard must not rely on it raising.
+    monkeypatch.setattr(permissions.os.path, "realpath", lambda p, *a, **k: os.path.abspath(p))
+    ws = str(tmp_path)
+    roots = permissions.RootsGuard(roots=[ws], workspace=ws)
+    assert not roots.check("read", {"path": "a\x00b"}, False).allowed
+    deny = permissions.PermissionGuard(
+        deny=permissions.parse_rules(["Read(secret/**)"]), workspace=ws)
+    assert not deny.check("read", {"path": "secret/a\x00b"}, False).allowed

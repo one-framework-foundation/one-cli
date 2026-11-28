@@ -28,7 +28,7 @@ def test_exact_utf8_receipt_is_private_and_persisted(tmp_path, monkeypatch):
     monkeypatch.setattr(session, "SESSION_DIR", tmp_path / "sessions")
     r, w = os.pipe()
     monkeypatch.setenv("ONECLI_EXECUTOR_EVIDENCE_FD", str(w))
-    monkeypatch.setenv("ONECLI_BRIDGE_TURN_ID", "bridge-turn")
+    monkeypatch.setenv("ONECLI_BRIDGE_TURN_ID", "fixture-turn")
     events, text = [], "évidence\n"
     provider = Provider(
         Turn(
@@ -67,7 +67,7 @@ def test_exact_utf8_receipt_is_private_and_persisted(tmp_path, monkeypatch):
     assert receipts == [
         {
             "type": "executor_write_receipt",
-            "turn_id": "bridge-turn",
+            "turn_id": "fixture-turn",
             "call_id": "write-unique",
             "path": str(tmp_path / "proof.txt"),
             "sha256": hashlib.sha256(text.encode()).hexdigest(),
