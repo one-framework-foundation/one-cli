@@ -11,6 +11,7 @@ from onecli import guard, hooks, mcp, permissions, session, spill, tools
 from onecli.agent import Agent
 from onecli.providers.base import ToolCall, Turn
 from onecli.subagent import EXPLORER, Spawner
+from privacy import assert_private
 
 
 class Scripted:
@@ -50,6 +51,7 @@ def test_code_binding_cannot_dispatch_unoffered_write(tmp_path):
 
 def test_project_hook_requires_per_run_trust(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "empty-home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "empty-home"))
     settings = tmp_path / ".claude" / "settings.json"
     settings.parent.mkdir()
     settings.write_text(json.dumps({"hooks": {"SessionStart": [{"hooks": [
@@ -86,6 +88,7 @@ def test_mcp_does_not_inherit_operator_credentials(monkeypatch):
 
 
 @pytest.mark.parametrize("tool", ["read", "write", "edit", "ls", "glob", "grep"])
+@pytest.mark.symlink
 def test_roots_refuse_symlink_escape(tmp_path, tool):
     workspace = tmp_path / "work"
     workspace.mkdir()
@@ -96,6 +99,7 @@ def test_roots_refuse_symlink_escape(tmp_path, tool):
     assert not policy.check(tool, {"path": "link/new.txt"}, False).allowed
 
 
+@pytest.mark.symlink
 def test_path_allowlist_refuses_symlink_escape(tmp_path):
     (tmp_path / "link").symlink_to(tmp_path.parent / "outside")
     policy = permissions.PermissionGuard(permissions.parse_rules(["Read(link)"]), workspace=str(tmp_path))
@@ -107,6 +111,7 @@ def test_path_allowlist_refuses_symlink_escape(tmp_path):
     ("edit", {"old_string": "outside", "new_string": "changed"}),
 ])
 @pytest.mark.parametrize("ancestor", [False, True])
+@pytest.mark.symlink
 def test_file_operation_refuses_link_swapped_after_guard(tmp_path, tool, args, ancestor):
     workspace = tmp_path / "work"
     workspace.mkdir()
@@ -134,6 +139,7 @@ def test_file_operation_refuses_link_swapped_after_guard(tmp_path, tool, args, a
     assert outside.read_text() == "outside"
 
 
+@pytest.mark.symlink
 def test_guarded_grep_does_not_read_descendant_symlinks(tmp_path):
     workspace = tmp_path / "work"
     workspace.mkdir()
@@ -165,12 +171,12 @@ def test_session_and_draft_created_private_under_permissive_umask(tmp_path, monk
         session.save_draft("fixture", "synthetic draft")
     finally:
         os.umask(previous)
-    assert session.SESSION_DIR.stat().st_mode & 0o777 == 0o700
+    assert_private(session.SESSION_DIR)
     for path in session.SESSION_DIR.iterdir():
-        assert path.stat().st_mode & 0o777 == 0o600
+        assert_private(path)
 
 
-@pytest.mark.parametrize("link_kind", ["file", "directory", "hardlink"])
+@pytest.mark.parametrize("link_kind", [pytest.param("file", marks=pytest.mark.symlink), pytest.param("directory", marks=pytest.mark.symlink), "hardlink"])
 def test_session_storage_refuses_unsafe_links(tmp_path, monkeypatch, link_kind):
     root = tmp_path / "sessions"
     root.mkdir()
@@ -196,8 +202,8 @@ def test_spills_are_private(tmp_path):
         store.spill("read", "synthetic" * 2000, 8_000)
     finally:
         os.umask(previous)
-    assert store.root.stat().st_mode & 0o777 == 0o700
-    assert next(store.root.iterdir()).stat().st_mode & 0o777 == 0o600
+    assert_private(store.root)
+    assert_private(next(store.root.iterdir()))
 
 
 @pytest.mark.parametrize("failure", ["nonzero", "timeout", "startup"])
@@ -230,6 +236,7 @@ def test_serving_only_exposes_host_loopback(tmp_path, native):
     ("edit", {"old_string": "outside", "new_string": "changed"}),
     ("ls", {}),
 ])
+@pytest.mark.symlink
 def test_symlink_parent_components_cannot_change_authorized_destination(tmp_path, tool, args):
     workspace = tmp_path / "work"
     (workspace / "deep" / "inner").mkdir(parents=True)
@@ -240,6 +247,11 @@ def test_symlink_parent_components_cannot_change_authorized_destination(tmp_path
     # realpath authorizes work/target; lexical cancellation opens tmp/target.
     path = "link/../../target"
     policy = permissions.RootsGuard([str(workspace)], str(workspace))
+    if sys.platform == "win32":
+        # Windows collapses `..` before it follows a link, in realpath and in
+        # the open alike, so the path names tmp/target and the guard refuses it.
+        assert not policy.check(tool, {"path": path}, tools.is_mutating(tool)).allowed
+        return
     assert policy.check(tool, {"path": path}, tools.is_mutating(tool)).allowed
     output = tools.run(tool, {"path": path, **args}, str(workspace))
     assert output.startswith("error:"), output
@@ -278,6 +290,7 @@ def test_guarded_glob_does_not_descend_without_recursive_pattern(tmp_path, monke
 
 
 @pytest.mark.parametrize("tool", ["glob", "grep"])
+@pytest.mark.symlink
 def test_guarded_search_does_not_erase_symlink_parent_components(tmp_path, monkeypatch, tool):
     from onecli import secureio
     workspace = tmp_path / "work"
@@ -301,7 +314,6 @@ def test_guarded_search_does_not_erase_symlink_parent_components(tmp_path, monke
 def test_parent_creation_path_has_no_mocked_mutations(monkeypatch, path):
     from onecli import secureio
     from io import StringIO
-    from types import SimpleNamespace
     effects = []
     policy = permissions.RootsGuard(["/virtual-fixture/work"], "/virtual-fixture/work")
     assert policy.check("write", {"path": path}, True).allowed
@@ -310,17 +322,20 @@ def test_parent_creation_path_has_no_mocked_mutations(monkeypatch, path):
         effects.append(("mkdir", component))
         raise FileExistsError(component)
 
-    monkeypatch.setattr(secureio.os, "mkdir", mkdir)
-    monkeypatch.setattr(secureio.os, "open", lambda *args, **kwargs: 123)
-    monkeypatch.setattr(secureio.os, "close", lambda fd: None)
-    monkeypatch.setattr(secureio.os, "fstat", lambda fd: SimpleNamespace(st_mode=0o100600, st_nlink=1))
-    monkeypatch.setattr(secureio.os, "ftruncate", lambda *args: effects.append(("truncate", args)))
-    monkeypatch.setattr(secureio.os, "fdopen", lambda *args, **kwargs: StringIO())
-    try:
-        with secureio.text_file(Path("/virtual-fixture/work") / path, "w") as fh:
-            fh.write("fixture")
-    except OSError:
-        pass
+    # secureio.os is the real os module: undo the fakes before pytest itself
+    # touches os.fstat again.
+    with monkeypatch.context() as patch:
+        patch.setattr(secureio.os, "mkdir", mkdir)
+        patch.setattr(secureio.os, "open", lambda *args, **kwargs: 123)
+        patch.setattr(secureio.os, "close", lambda fd: None)
+        patch.setattr(secureio.os, "fstat", lambda fd: os.stat_result((0o100600, 0, 0, 1, 0, 0, 0, 0, 0, 0)))
+        patch.setattr(secureio.os, "ftruncate", lambda *args: effects.append(("truncate", args)))
+        patch.setattr(secureio.os, "fdopen", lambda *args, **kwargs: StringIO())
+        try:
+            with secureio.text_file(Path("/virtual-fixture/work") / path, "w") as fh:
+                fh.write("fixture")
+        except OSError:
+            pass
     assert effects == []
 
 
@@ -358,13 +373,15 @@ def test_directory_creation_rejects_parent_components_before_mkdir(tmp_path, mon
 def test_directory_follows_root_owned_system_symlink(tmp_path):
     from onecli import secureio
 
-    if os.geteuid() != 0 and not (Path("/bin").is_symlink() or Path("/var").is_symlink()):
+    root = hasattr(os, "geteuid") and os.geteuid() == 0
+    if not root and not (Path("/bin").is_symlink() or Path("/var").is_symlink()):
         pytest.skip("no root-owned symlinked system directory on this host")
     target = Path("/bin") if Path("/bin").is_symlink() else Path("/var")
     with secureio.directory(target) as fd:
         assert os.fstat(fd).st_uid == 0
 
 
+@pytest.mark.symlink
 def test_directory_refuses_user_owned_symlinked_directory(tmp_path):
     from onecli import secureio
 
@@ -392,7 +409,7 @@ def test_no_private_address_ships_as_a_package_default():
     private_range = re.compile(r"://100\.64\.\d+\.\d+")
     offenders = []
     for path in pkg_root.rglob("*.py"):
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
         if private_range.search(text):
             offenders.append(str(path))
     assert offenders == [], f"private address hardcoded in: {offenders}"

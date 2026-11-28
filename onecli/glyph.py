@@ -9,9 +9,10 @@ import atexit
 import json
 import os
 from pathlib import Path
-import select
 import shutil
 import subprocess
+
+from onecli import lineread
 
 ASSET_PATH = Path(__file__).resolve().parent / "assets" / "glyph_terminal.mjs"
 
@@ -70,12 +71,11 @@ class GlyphEngine:
             }) + "\n"
             proc.stdin.write(payload)
             proc.stdin.flush()
-            r, _, _ = select.select([proc.stdout], [], [], 1.5)
-            if not r:
+            line = lineread.readline(proc.stdout, 1.5)
+            if line is None:
                 self.close()
                 self._disabled = True
                 return self._fallback_frame(cols, rows)
-            line = proc.stdout.readline()
             if not line:
                 return self._fallback_frame(cols, rows)
             data = json.loads(line)

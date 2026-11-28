@@ -112,11 +112,12 @@ def _ram_mb() -> int:
 
 
 def _free_gb(path: Path) -> float:
+    # disk_usage, not statvfs: Windows has no statvfs.
     try:
-        st = os.statvfs(path)
+        free = shutil.disk_usage(path).free
     except OSError:
         return 0.0
-    return round(st.f_bavail * st.f_frsize / (1024 ** 3), 1)
+    return round(free / (1024 ** 3), 1)
 
 
 def models_dir() -> Path:

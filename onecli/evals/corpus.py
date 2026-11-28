@@ -53,6 +53,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from pathlib import Path
 
+from .. import shells
 from .bench import Task, _run
 
 DEFAULT_ROOT = Path.home() / ".one-cli" / "corpus"
@@ -429,7 +430,14 @@ def oracle(task: CorpusTask, *, timeout_sec: float = 300.0) -> OracleResult:
             return OracleResult(task.name, True, discriminating=False,
                                 detail="checker passes an untouched workspace")
 
-        proc = _run(["bash", str(task.solution)], cwd=workspace,
+        # solve.sh is POSIX bash. On Windows that must be a real bash, never the
+        # WSL launcher: a hung WSL held the workspace open past the timeout.
+        try:
+            bash = shells.bash_path()
+        except shells.ShellUnavailable as exc:
+            return OracleResult(task.name, True, discriminating=True,
+                                detail=f"solve.sh not run: {exc}")
+        proc = _run([bash, str(task.solution)], cwd=workspace,
                     timeout=timeout_sec)
         if proc is None:
             return OracleResult(task.name, True, discriminating=True,

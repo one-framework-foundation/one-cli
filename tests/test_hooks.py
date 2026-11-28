@@ -81,7 +81,7 @@ def test_trusted_sources_are_user_then_workspace_then_local(tmp_path):
     assert found[1] == os.path.join(str(tmp_path), ".claude", "settings.json")
     assert found[2] == os.path.join(str(tmp_path), ".claude",
                                     "settings.local.json")
-    assert found[3] == "/tmp/extra.json"
+    assert found[3] == os.path.abspath("/tmp/extra.json")  # C:\tmp\extra.json on Windows
 
 
 def test_an_unknown_event_is_reported_not_armed(tmp_path):
@@ -489,6 +489,7 @@ def test_settings_paths_reads_each_file_once(tmp_path, monkeypatch):
     (home / ".claude").mkdir(parents=True)
     (home / ".claude" / "settings.json").write_text('{"hooks": {}}')
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
 
     paths = hooks.settings_paths(str(home))
 
@@ -501,6 +502,7 @@ def test_settings_paths_keeps_distinct_sources(tmp_path, monkeypatch):
     (home / ".claude").mkdir(parents=True)
     (home / ".claude" / "settings.json").write_text('{"hooks": {}}')
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
     work = tmp_path / "work"
     (work / ".claude").mkdir(parents=True)
     (work / ".claude" / "settings.json").write_text('{"hooks": {}}')

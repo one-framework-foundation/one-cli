@@ -16,6 +16,7 @@ from onecli import ask as asklib
 from onecli import codemode as codelib
 from onecli import jobs as joblib
 from onecli import spill as spilllib
+from onecli import shells
 from onecli import subagent as sublib
 from onecli import todo as todolib
 from onecli import skills as skilllib
@@ -188,6 +189,21 @@ _register(Tool(
         "timeout": {**_INT, "description": "Seconds before the command is killed. Default 120."},
     }, ["command"]),
     fn=shell.bash,
+    mutating=True,
+))
+
+_register(Tool(
+    name="powershell",
+    description=(
+        "Run a PowerShell command (pwsh, else powershell.exe) in the workspace "
+        "and return combined stdout/stderr plus the exit code. Use it on "
+        "Windows, where bash is refused when it would start WSL."
+    ),
+    parameters=_obj({
+        "command": _STR,
+        "timeout": {**_INT, "description": "Seconds before the command is killed. Default 120."},
+    }, ["command"]),
+    fn=shell.powershell,
     mutating=True,
 ))
 
@@ -414,7 +430,10 @@ def run(name: str, arguments: dict, workspace: str, spill=None,
         return f"error: {type(exc).__name__}: {exc}"
     if not tool.spills:
         return out
-    return spilllib.apply(out, name, spill, room)
+    bounded = spilllib.apply(out, name, spill, room)
+    if isinstance(out, shells.ShellOutput) and bounded is not out:
+        return shells.ShellOutput(bounded, out.exit_code)
+    return bounded
 
 
 __all__ = ["Tool", "REGISTRY", "schemas", "run", "is_mutating", "JOB_TOOL_NAMES", "ASK_TOOL_NAMES",

@@ -17,6 +17,7 @@ import pytest
 from onecli import chat as chatlib
 from onecli import config, presence, providers, session
 from onecli.providers.base import ProviderError, ToolCall, Turn
+from privacy import assert_private
 
 
 class FakeWire:
@@ -346,7 +347,6 @@ def test_save_writes_the_transcript(chat, tmp_path):
 
 def test_save_writes_an_owner_only_transcript(chat, tmp_path):
     import os
-    import stat
     chat.ask("hello")
     out = tmp_path / "saved.md"
     old = os.umask(0o022)
@@ -354,7 +354,7 @@ def test_save_writes_an_owner_only_transcript(chat, tmp_path):
         chatlib.dispatch(chat, f"/save {out}")
     finally:
         os.umask(old)
-    assert stat.S_IMODE(out.stat().st_mode) == 0o600
+    assert_private(out)
 
 
 def test_resume_loads_a_session_and_lifts_the_system_prompt_out(chat, tmp_path):
@@ -996,7 +996,7 @@ def test_ctrl_c_in_a_one_shot_exits_130_and_closes(monkeypatch, tmp_path):
 def test_the_input_lane_is_paused_while_an_approval_reads_stdin(chat):
     """The lane and the approval read one descriptor; only one may read it."""
     import os
-    import select
+    from onecli import lineread
 
     r, w = os.pipe()
     stream = os.fdopen(r, "r")
@@ -1007,8 +1007,8 @@ def test_the_input_lane_is_paused_while_an_approval_reads_stdin(chat):
     def ask(question):
         seen["lane_reading"] = chat.input_lane._thread is not None
         os.write(w, b"y\n")
-        ready, _, _ = select.select([stream], [], [], 2.0)
-        return stream.readline() if ready else ""
+        # lineread, not select: Windows select() refuses a pipe.
+        return lineread.readline(stream, 2.0) or ""
 
     chat.ask_line = ask
     chat.input_lane.start()

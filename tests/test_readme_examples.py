@@ -57,7 +57,7 @@ def exercise_examples(home: Path):
               patch.object(onboard.menu, 'choose', lambda *a, **k: 0),
               patch.object(cli, 'interactive', lambda *a, **k: 0),
               patch.object(onboard, 'interactive', lambda: True),
-              patch('os.environ', {'HOME': str(home), 'CI': '1', 'ONECLI_NO_UPDATE_CHECK': '1'}),
+              patch('os.environ', {'HOME': str(home), 'USERPROFILE': str(home), 'CI': '1', 'ONECLI_NO_UPDATE_CHECK': '1'}),
               redirect_stdout(output), redirect_stderr(errors)):
             # Bare one runs the actual first-run wizard, writes a private drop-in
             # and verifies the connection. Only the terminal/menu input is scripted.

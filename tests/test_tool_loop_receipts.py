@@ -1,3 +1,4 @@
+import pytest
 from onecli.tools.shell import bash
 from onecli import terminal
 from onecli.toolview import result
@@ -8,6 +9,7 @@ def test_tail_preserves_failure():
 def test_successful_pipeline():
     assert bash('.', 'printf hello | cat') == 'exit 0\nhello'
 
+@pytest.mark.curses_ui
 def test_compact_command_expands_losslessly():
     ui = terminal.Surface()
     command = 'python3 look.py --ask "' + 'describe this image ' * 50 + '"'
@@ -26,6 +28,7 @@ def test_error_flood_bounded_and_final_failure_visible():
     assert '\n'.join(line[2:] for line in result(output, True)) == output
 
 
+@pytest.mark.curses_ui
 def test_long_output_narrow_screen_expands():
     ui = terminal.Surface()
     output = 'exit 2\nerror: ' + 'detail ' * 100
@@ -35,6 +38,7 @@ def test_long_output_narrow_screen_expands():
     assert len(ui.transcript_rows(48)) > 10
 
 
+@pytest.mark.curses_ui
 def test_command_rerenders_after_resize():
     ui = terminal.Surface()
     ui.tool_start('bash', {'command': 'echo ' + 'x' * 100})

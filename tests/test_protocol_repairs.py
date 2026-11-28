@@ -114,7 +114,8 @@ def _startup_process(home, barrier, queue):
 
 
 def test_update_reserves_across_processes(tmp_path):
-    ctx = multiprocessing.get_context('fork')
+    methods = multiprocessing.get_all_start_methods()
+    ctx = multiprocessing.get_context('fork' if 'fork' in methods else 'spawn')
     barrier, queue = ctx.Barrier(4), ctx.Queue()
     children = [ctx.Process(target=_startup_process, args=(str(tmp_path), barrier, queue)) for _ in range(4)]
     for child in children:

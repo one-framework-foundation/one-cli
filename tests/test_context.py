@@ -843,3 +843,34 @@ def test_input_ceiling_reservation_covers_a_growing_request(tmp_path):
     assert result.stopped == "budget_input", result.error
     assert result.text == "answer from collected evidence"
     assert result.cost["input_tokens"] <= 7000
+
+
+def test_an_sglang_or_vllm_window_comes_from_v1_models(monkeypatch):
+    """SGLang and vLLM serve no /props; their served window is max_model_len
+    on /v1/models. Missing it sized a 16384-token SGLang slot as 262144, so
+    the agent never compacted and the endpoint refused the boot prompt with
+    a bare 400.
+    """
+    import urllib.error
+    from onecli import config
+
+    class _Resp:
+        def __init__(self, body): self.body = body
+        def read(self): return self.body
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    listing = (b'{"data": [{"id": "/m/qwen", "root": "/m/qwen", "max_model_len": 16384},'
+               b' {"id": "other", "max_model_len": 4096}]}')
+
+    def fake_urlopen(url, timeout=None):
+        if url.endswith("/props"):
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+        assert url == "http://h:8917/v1/models"
+        return _Resp(listing)
+
+    monkeypatch.setattr(config.urllib.request, "urlopen", fake_urlopen)
+    assert config.served_context_window("http://h:8917/v1", model="/m/qwen") == 16384
+    # Two models and none named: no guess.
+    assert config.served_context_window("http://h:8917/v1") is None
+    assert config.resolve_context_window("/m/qwen", "lane", "http://h:8917/v1") == 16384

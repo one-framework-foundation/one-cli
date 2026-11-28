@@ -103,7 +103,7 @@ def run_one(args: list[str], ws: Path, ceiling: float, stdin: str = "",
                            # Match the trusted import root used by the arena;
                            # -w selects the workspace without importing it.
                            timeout=ceiling, env=env, cwd=str(ROOT),
-                           start_new_session=True, errors="replace")
+                           start_new_session=True, encoding="utf-8", errors="replace")
         return p.returncode, p.stdout, p.stderr, time.time() - t0
     except subprocess.TimeoutExpired as exc:
         out = exc.stdout or ""
@@ -123,7 +123,7 @@ def lane_requests() -> list[dict]:
     if not LANE_LOG.exists():
         return []
     out = []
-    for line in LANE_LOG.read_text(errors="replace").splitlines():
+    for line in LANE_LOG.read_text(encoding="utf-8", errors="replace").splitlines():
         try:
             out.append(json.loads(line))
         except ValueError:

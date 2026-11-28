@@ -60,7 +60,7 @@ class ReplayModel:
         return Turn(tool_calls=calls)
 
 
-def _replay(tmp_path, monkeypatch):
+def _replay(tmp_path, monkeypatch, *, discovery_limit=loops.DISCOVERY_LIMIT):
     real = toolkit.run
 
     def run(name, arguments, workspace, **kw):
@@ -71,7 +71,8 @@ def _replay(tmp_path, monkeypatch):
     monkeypatch.setattr(toolkit, "run", run)
     rounds = json.loads(FIXTURE.read_text())["rounds"]
     model = ReplayModel(rounds)
-    result = Agent(model, str(tmp_path), max_steps=len(rounds) * 2 + 20).run("build it")
+    result = Agent(model, str(tmp_path), max_steps=len(rounds) * 2 + 20,
+                   loop_guard=loops.LoopGuard(discovery_limit=discovery_limit)).run("build it")
     notes = [r for r in model.results if "[loop-guard] bash has now refused" in r]
     return rounds, model, result, notes
 
@@ -87,8 +88,10 @@ def test_reworded_refusals_are_named_from_the_second_one(tmp_path, monkeypatch):
 
 
 
-def test_the_recorded_long_build_still_runs_to_the_end(tmp_path, monkeypatch):
-    rounds, model, result, notes = _replay(tmp_path, monkeypatch)
+def test_the_recorded_long_build_runs_with_discovery_gate_disabled(tmp_path, monkeypatch):
+    # This replay cannot obey a final checkpoint: it always says COMMIT.
+    # Preserve full refusal-replay coverage without bypassing default policy.
+    rounds, model, result, notes = _replay(tmp_path, monkeypatch, discovery_limit=0)
     assert model.n == len(rounds) and result.stopped == "answered"
     assert result.text == "done"
 
@@ -203,3 +206,11 @@ def test_hints_stay_bounded_on_huge_inputs(tmp_path, monkeypatch):
     monkeypatch.setattr(fs, "NEAREST_SCAN", 10)
     (tmp_path / "long.py").write_text("x = 1\n" * 50)
     assert "too long to suggest" in fs.edit(str(tmp_path), "long.py", "y = 2", "z")
+
+
+def test_default_gate_stops_replay_that_keeps_ignoring_final_checkpoint(tmp_path, monkeypatch):
+    rounds, model, result, _ = _replay(tmp_path, monkeypatch)
+    assert model.n < len(rounds)
+    assert result.text != 'done'
+    assert result.stopped == 'budget'
+    assert 'unexecuted commitment' in result.error

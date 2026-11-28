@@ -19,7 +19,7 @@ sha256sum one_core_cli-<version>-py3-none-any.whl
 ```
 
 The license expression and the sha256 of `LICENSE.md` are declared in
-[`docs/release-rights.json`](release-rights.json), and the release workflow
+`docs/release-rights.json` in the tagged checkout. The release workflow
 refuses an artifact whose license material does not match.
 
 ## Release admission

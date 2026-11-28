@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import json
+import shlex
 import sys
 
 import pytest
@@ -199,7 +200,7 @@ def test_a_pretty_printed_deny_from_a_guard_program_refuses(tmp_path):
         "import json, sys\nsys.stdin.read()\n"
         "print(json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse', "
         "'permissionDecision': 'deny', 'permissionDecisionReason': 'no rm'}}, indent=2))\n")
-    chain = guard.SubprocessGuard([f"{sys.executable} {script}"], workspace=str(tmp_path))
+    chain = guard.SubprocessGuard([f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}"], workspace=str(tmp_path))
     verdict = chain.check("bash", {"command": "rm -rf x"}, True)
     assert not verdict.allowed and "no rm" in verdict.reason
 
@@ -250,9 +251,11 @@ def test_workspace_skills_need_trust_project_config(tmp_path):
         "project-skill", "home-skill"}
 
 
+@pytest.mark.symlink
 def test_a_workspace_skill_cannot_symlink_out_of_the_workspace(tmp_path, monkeypatch):
     ws, outside = tmp_path / "ws", tmp_path / "outside"
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
     _skill(outside, "leak", "---\nname: leak\n---\nSECRET\n")
     root = ws / ".claude" / "skills"
     root.mkdir(parents=True)
@@ -268,6 +271,7 @@ def test_a_workspace_skill_cannot_symlink_out_of_the_workspace(tmp_path, monkeyp
 def test_a_skill_file_passes_the_path_rules(tmp_path, monkeypatch):
     ws = tmp_path / "ws"
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
     _skill(ws / ".claude" / "skills", "guarded")
     chain = guard.GuardChain(permissions.build(str(ws), disallowed=["Read(.claude/**)"]))
     out = toolkit.run("skill", {"name": "guarded"}, str(ws), trust_project=True,
@@ -279,6 +283,7 @@ def test_home_skills_still_load_under_the_workspace_boundary(tmp_path, monkeypat
     ws, home = tmp_path / "ws", tmp_path / "home"
     ws.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
     _skill(home / ".claude" / "skills", "shared")
     out = toolkit.run("skill", {"name": "shared"}, str(ws),
                       path_guards=permissions.build(str(ws)))

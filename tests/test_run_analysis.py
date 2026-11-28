@@ -53,6 +53,22 @@ def test_denial_return_and_secret_redaction(tmp_path):
     assert log[-1]['metrics']['denied_calls'] == 3
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX shell fixture')
+def test_analysis_persists_shell_exit_codes_without_output(tmp_path):
+    scripted = Scripted([
+        Turn(tool_calls=[
+            ToolCall('ok', 'bash', {'command': 'printf secret-output; exit 0'}),
+            ToolCall('fail', 'bash', {'command': 'printf secret-output; exit 7'}),
+        ]),
+        Turn(text='done'),
+    ])
+    Agent(scripted, str(tmp_path)).run('check both commands')
+    log = records()[0]
+    assert [row.get('exit_code') for row in log if row['kind'] == 'tool_end'] == [0, 7]
+    assert log[-1]['metrics']['tool_exit_failures'] == 1
+    assert 'secret-output' not in json.dumps(log)
+
+
 @pytest.mark.parametrize('exc,status', [(KeyboardInterrupt(), 'interrupt'), (RuntimeError('secret'), 'crash')])
 def test_exception_recorded_and_original_exception_preserved(tmp_path, exc, status):
     agent = Agent(Scripted([exc]), str(tmp_path))

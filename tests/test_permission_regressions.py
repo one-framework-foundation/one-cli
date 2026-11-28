@@ -117,7 +117,7 @@ def test_role_network_and_anthropic_credentials_documented(name):
 
 @pytest.mark.parametrize('name', ['SECURITY.md', 'docs/reproducible-releases.md'])
 def test_anthropic_metadata_documents_both_credentials(name):
-    text = (ROOT / name).read_text()
+    text = (ROOT / name).read_text(encoding="utf-8")
     metadata = next(line for line in text.splitlines() if '| Anthropic-compatible model request' in line)
     assert 'x-api-key' in metadata and 'Authorization: Bearer <key>' in metadata
 
@@ -125,16 +125,16 @@ def test_anthropic_metadata_documents_both_credentials(name):
 @pytest.mark.parametrize('content', ['{broken', '\ufffd', '[]', '{"models": "bad"}'])
 def test_invalid_catalog_is_never_overwritten(tmp_path, monkeypatch, content):
     path = tmp_path / 'models.json'
-    path.write_text(content)
+    path.write_text(content, encoding="utf-8")
     monkeypatch.setattr(catalog, 'USER_CATALOG', path)
     with pytest.raises(ValueError, match='refusing to overwrite'):
         catalog.add_user_model(model())
-    assert path.read_text() == content
+    assert path.read_text(encoding="utf-8") == content
 
 
 def test_catalog_read_warns_on_parse_error(tmp_path, capsys):
     path = tmp_path / 'models.json'
-    path.write_text('{bad')
+    path.write_text("{bad", encoding="utf-8")
     assert catalog._read(path) == []
     assert str(path) in capsys.readouterr().err
 
@@ -193,6 +193,7 @@ def test_non_utf8_env_file_is_unreadable(tmp_path):
 
 
 @pytest.mark.parametrize('verb', ['pull', 'remove'])
+@pytest.mark.symlink
 def test_model_commands_report_symlink_escape(tmp_path, monkeypatch, capsys, verb):
     root = tmp_path / 'models'
     root.mkdir()
@@ -211,7 +212,9 @@ def test_remove_reports_trash_failure(tmp_path, monkeypatch):
     path = tmp_path / 'model.gguf'
     path.write_bytes(b'abc')
     monkeypatch.setattr(pull.shutil, 'which', lambda _: '/usr/bin/trash')
-    monkeypatch.setattr(pull.os, 'spawnvp', lambda *_: 1)
+    monkeypatch.delattr(pull.os, 'spawnvp', raising=False)  # as on Windows
+    monkeypatch.setattr(pull.subprocess, 'run',
+                        lambda *_, **__: pull.subprocess.CompletedProcess(_, 1))
     with pytest.raises(pull.PullError, match='trash failed'):
         pull.remove(model(), tmp_path)
     assert path.exists()
@@ -264,7 +267,7 @@ def test_stop_survives_timeout_after_kill(monkeypatch):
     proc = Mock()
     proc.wait.side_effect = subprocess.TimeoutExpired('fixture', 0)
     monkeypatch.setattr(jobs, 'GRACE', 0)
-    monkeypatch.setattr(jobs.os, 'killpg', lambda *_: None)
+    monkeypatch.setattr(jobs.proctree, 'kill_group', lambda *_a, **_k: None)
     jobs.stop_process(proc, 123)
     assert proc.wait.call_count == 2
 
@@ -285,3 +288,23 @@ def test_release_toolchain_security_floors():
     pins = dict(line.split('==') for line in (ROOT / 'scripts/release-build-requirements.txt').read_text().splitlines())
     assert tuple(map(int, pins['wheel'].split('.'))) >= (0, 46, 2)
     assert tuple(map(int, pins['setuptools'].split('.'))) >= (83, 0, 0)
+
+
+def test_free_space_works_without_statvfs(monkeypatch, tmp_path):
+    # Windows has no os.statvfs; free space must still be measured.
+    from onecli.serving import hostfacts, pull
+    from types import SimpleNamespace
+    monkeypatch.delattr(pull.os, 'statvfs', raising=False)
+    monkeypatch.setattr(pull.shutil, 'disk_usage',
+                        lambda _: SimpleNamespace(free=5 * 1024 ** 3))
+    assert pull.free_bytes(tmp_path) == 5 * 1024 ** 3
+    assert hostfacts._free_gb(tmp_path) == 5.0
+
+
+def test_provider_dirs_split_on_the_platform_path_separator(monkeypatch):
+    # A Windows list is ';'-separated and every entry holds a drive colon.
+    import os
+    from onecli import config
+    monkeypatch.setattr(os, 'pathsep', ';')
+    monkeypatch.setenv(config.PROVIDER_DIR_ENV, r'C:\one\a;D:\one\b')
+    assert [str(d) for d in config.provider_dirs()[1:]] == [r'C:\one\a', r'D:\one\b']

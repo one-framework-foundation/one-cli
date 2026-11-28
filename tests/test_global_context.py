@@ -25,6 +25,7 @@ def test_doctor_names_explicit_source(tmp_path):
 
 def test_doctor_command_prints_instruction_source(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setattr(onboard, "doctor_report", lambda: ([], True))
     monkeypatch.setattr(serving.hostfacts, "collect", lambda: type("Facts", (), {
         "hostname": "fixture", "can_serve": lambda self: False,
@@ -48,6 +49,7 @@ def test_invalid_choice_is_visible_instead_of_silently_falling_back(tmp_path):
 
 def test_setup_records_choice_without_local_server(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setattr(serving.menu, "_tty", lambda: True)
     monkeypatch.setattr(serving.menu, "choose", lambda title, options, **k: 1)
     monkeypatch.setattr(serving.hostfacts, "collect", lambda: type("Facts", (), {
@@ -60,6 +62,7 @@ def test_setup_records_choice_without_local_server(tmp_path, monkeypatch):
 
 def test_automatic_setup_never_changes_context(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setattr(serving.menu, "choose",
                         lambda *a, **k: pytest.fail("menu opened"))
     monkeypatch.setattr(serving.hostfacts, "collect", lambda: type("Facts", (), {

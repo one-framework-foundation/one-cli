@@ -22,6 +22,8 @@ Shape, kept small and stable:
     {"e":"waiting","step":3}
     {"e":"tool_start","step":3,"tool":"Read","arg":""}
     {"e":"tool_end","step":3,"tool":"Read","ok":true}
+    {"e":"tool_end","step":4,"tool":"bash","ok":true,"exit_code":1}
+    {"e":"acceptance_check","step":5,"passed":false,"exit_code":7}
     {"e":"compact","step":7,"ok":false,"failure":"starved"}
     {"e":"fallback","to":"local-27b"}
     {"e":"empty_retry","step":12,"finish_reason":"length"}
@@ -30,6 +32,8 @@ Shape, kept small and stable:
 one line per token would swamp the pipe. By default model text never enters
 this stream. Explicit --text-events adds bounded public-text deltas for a UI;
 tool argument bodies and private reasoning are never emitted as text deltas.
+With a completion check, candidate answer text stays in the final result.
+A shell exit code reports the process result independently of tool status.
 """
 
 from __future__ import annotations
@@ -40,7 +44,7 @@ import time
 from typing import Callable
 
 
-def emitter(stream=None, step=None, include_text=False) -> Callable[[str, dict], None]:
+def emitter(stream=None, step=None, include_text=False, *, buffer_answers=False) -> Callable[[str, dict], None]:
     """Return an `on_event`-shaped sink that writes NDJSON to `stream`.
 
     `step` is a zero-argument callable returning the step index the run is on.
@@ -51,6 +55,7 @@ def emitter(stream=None, step=None, include_text=False) -> Callable[[str, dict],
     step_of = step if step is not None else (lambda: 0)
     last_progress = float('-inf')
     arrived_chars = 0
+    started = time.monotonic()
 
     def write(payload: dict) -> None:
         try:
@@ -64,25 +69,30 @@ def emitter(stream=None, step=None, include_text=False) -> Callable[[str, dict],
     def emit(kind: str, data: dict) -> None:
         nonlocal last_progress, arrived_chars
 
-        if kind == "text_delta":
-            chunk = data.get("chunk")
-            if not chunk:
+        if kind in ("text_delta", "wire_activity"):
+            raw_chunk = data.get("chunk") if kind == "text_delta" else None
+            chunk = raw_chunk if isinstance(raw_chunk, str) else ""
+            raw_count = data.get("chars", 0)
+            count = len(chunk) if chunk else raw_count if isinstance(raw_count, int) else 0
+            if not count:
                 return
-            if include_text and data.get("kind") == "text":
+            if (kind == "text_delta" and include_text and not buffer_answers
+                    and data.get("kind") == "text"):
                 # Explicit public-text channel. Reasoning and tool arguments
                 # remain content-free even when a UI opts into answer deltas.
                 # Bound each encoded line below the parent's pipe read limit.
                 for offset in range(0, len(chunk), 2048):
                     write({"e": "text_delta", "step": step_of(),
                            "text": chunk[offset:offset + 2048]})
-            arrived_chars += len(chunk)
+            arrived_chars += count
             now = time.monotonic()
             if now - last_progress >= 1.0:
                 last_progress = now
                 write({"e": "progress", "step": step_of(),
-                       "kind": data.get("kind"), "chars": arrived_chars})
+                       "kind": data.get("kind"), "chars": arrived_chars,
+                       "elapsed_s": round(now - started, 1)})
         elif kind == "assistant_text":
-            if include_text:
+            if include_text and not buffer_answers:
                 text = data["text"]
                 for offset in range(0, len(text), 2048):
                     write({"e": kind, "step": step_of(),
@@ -102,13 +112,28 @@ def emitter(stream=None, step=None, include_text=False) -> Callable[[str, dict],
                    **({"resolved": True} if data.get("resolved") else {})})
         elif kind == "meditate":
             write({"e": "meditate", "status": data["status"], "step": data["step"]})
+        elif kind == "prefill_wait":
+            write({"e": "progress", "step": step_of(), "kind": "prefill_wait",
+                   "waited_s": data["waited_s"],
+                   "prompt_tokens": data["prompt_tokens"]})
+        elif kind in ("backend_wait", "backend_returned"):
+            # A restarting model server: keep the parent's idle clock fed.
+            write({"e": "progress", "step": step_of(), "kind": kind,
+                   "waited_s": data.get("waited_s", 0)})
         elif kind == "session":
             write({"e": "session", "id": data["id"]})
         elif kind == "waiting":
             write({"e": "waiting", "step": data.get("step", 0)})
         elif kind == "turn":
             step = data.get("step")
-            write({"e": "turn", "step": getattr(step, "index", 0)})
+            payload = {"e": "turn", "step": getattr(step, "index", 0),
+                       "elapsed_s": round(time.monotonic() - started, 1)}
+            usage = getattr(getattr(step, "turn", None), "usage", {}) or {}
+            output_tokens = usage.get("completion_tokens") or usage.get("output_tokens")
+            seconds = getattr(step, "seconds", 0)
+            if isinstance(output_tokens, (int, float)) and seconds > 0:
+                payload["tokens_per_s"] = round(output_tokens / seconds, 1)
+            write(payload)
         elif kind in ("tool_start", "tool_denied", "tool_end"):
             call = data.get("call")
             name = getattr(call, "name", "") or ""
@@ -124,7 +149,11 @@ def emitter(stream=None, step=None, include_text=False) -> Callable[[str, dict],
                 payload["denied"] = bool(data.get("denied", False))
                 payload["ok"] = (not payload["denied"]
                                  and not str(output).startswith("error:"))
+                if data.get("exit_code") is not None:
+                    payload["exit_code"] = data["exit_code"]
             write(payload)
+        elif kind == "acceptance_check":
+            write({"e": kind, "step": step_of(), **data})
         elif kind == "compact":
             # `failure` and `fallback` are the difference between a status line
             # that says "context compaction failed" forty times and one that

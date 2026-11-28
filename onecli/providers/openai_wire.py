@@ -11,10 +11,13 @@ from __future__ import annotations
 
 from onecli.providers.context_metrics import serialize
 
-from onecli.providers.base import response_shapes
+from onecli.providers.base import ProviderResponseError, response_shapes
 
 import http.client
 import json
+import os
+import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -23,8 +26,10 @@ from urllib.parse import urlsplit
 from onecli import media
 from onecli.providers.base import (USER_AGENT, OnDelta, ProviderError,
                                    ToolCall, Turn, http_error_detail, idle_error,
-                                   sse_payloads, stream_content_seconds,
-                                   stream_idle_seconds,
+                                   estimate_prompt_tokens, first_frame_seconds,
+                                   set_read_timeout, sse_payloads,
+                                   stream_content_seconds, stream_idle_seconds,
+                                   stream_total_seconds,
                                    stream_with_idle_retry, truncated)
 
 
@@ -46,6 +51,112 @@ class _RejectRedirects(urllib.request.HTTPRedirectHandler):
 # is round-tripped rather than parsed. `index` is streaming bookkeeping and is
 # rebuilt from the fragment order, so it is not carried.
 _TOOL_CALL_KNOWN_KEYS = frozenset({"id", "type", "function", "index"})
+
+# A server started without a tool-call parser hands the model's call back as
+# text: Hermes JSON (`<tool_call>{"name":..,"arguments":..}</tool_call>`) or
+# Qwen XML (`<tool_call><function=name><parameter=k>v</parameter>..`). The
+# shape, not the model name, decides; only offered tool names are accepted.
+_TEXT_CALL = re.compile(r"<tool_call>\s*(.*?)\s*(?:</tool_call>|\Z)", re.S)
+_XML_FUNCTION = re.compile(r"<function=([^>\s]+)>(.*?)(?:</function>|\Z)", re.S)
+_XML_PARAMETER = re.compile(r"<parameter=([^>\s]+)>\n?(.*?)\n?(?:</parameter>|(?=<parameter=)|\Z)", re.S)
+
+
+def _param_value(raw: str, schema: dict):
+    if schema.get("type") == "string":
+        return raw
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return raw
+
+
+def _text_tool_calls(text: str, tools: list[dict]) -> tuple[str, list[ToolCall]]:
+    """(text without the call markup, calls) for calls written as text."""
+    offered = {(t.get("function") or {}).get("name"): t["function"]
+               for t in tools if isinstance(t, dict) and t.get("function")}
+    calls: list[ToolCall] = []
+    for body in _TEXT_CALL.findall(text):
+        name, args = "", None
+        if body.startswith("{"):
+            try:
+                obj = json.loads(body)
+            except ValueError:
+                continue
+            if isinstance(obj, dict):
+                name, args = obj.get("name") or "", obj.get("arguments")
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except ValueError:
+                        args = {"__unparsed__": args}
+        elif (fn := _XML_FUNCTION.search(body)):
+            name = fn.group(1)
+            props = ((offered.get(name) or {}).get("parameters") or {}).get("properties") or {}
+            args = {k: _param_value(v, props.get(k) or {})
+                    for k, v in _XML_PARAMETER.findall(fn.group(2))}
+        # An unoffered name is still a call: the loop refuses it and the model
+        # retries, where leaving it as text would show the markup to the user.
+        if not name or not isinstance(args, (dict, type(None))):
+            continue
+        calls.append(ToolCall(id=f"call_text_{len(calls)}", name=name,
+                              arguments=args or {}, extra={}))
+    if not calls:
+        return text, []
+    return _TEXT_CALL.sub("", text).strip(), calls
+
+
+# A caller may run one process per turn, so a template-opened reasoning block
+# learned in memory was forgotten before the next turn's first step streamed its
+# reasoning as answer text. The learned shape is kept per endpoint and model.
+_SHAPES_ENV = "ONECLI_WIRE_SHAPES"
+
+
+def _shapes_path() -> str:
+    return os.environ.get(_SHAPES_ENV) or os.path.expanduser("~/.one-cli/wire-shapes.json")
+
+
+def _shape_known(shape: str, key: str) -> bool:
+    try:
+        with open(_shapes_path()) as fh:
+            return key in json.load(fh).get(shape, [])
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def _remember_shape(shape: str, key: str) -> None:
+    path = _shapes_path()
+    try:
+        with open(path) as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    keys = set(data.get(shape, []))
+    if key in keys:
+        return
+    data[shape] = sorted(keys | {key})
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}"
+        with open(tmp, "w") as fh:
+            json.dump(data, fh)
+        os.replace(tmp, path)
+    except OSError:
+        # An optimisation: a read-only home must not stop a run.
+        pass
+
+
+def _hold_tool_markup(text: str) -> str:
+    """The streamable part of `text`: nothing from a (partial) `<tool_call>` on."""
+    cut = text.find("<tool_call>")
+    if cut >= 0:
+        return text[:cut]
+    tag = "<tool_call>"
+    for size in range(min(len(text), len(tag) - 1), 0, -1):
+        if tag.startswith(text[-size:]):
+            return text[:-size]
+    return text
 
 
 
@@ -85,14 +196,49 @@ def _open_code(text: str) -> bool:
     return fences % 2 == 1 or inline % 2 == 1
 
 
-def _reasoning_content(text: str, separate: bool, *, final: bool = True) -> tuple[str, str]:
+def _template_opened_split(text: str) -> tuple[str, str] | None:
+    """(answer, reasoning) when the chat template, not the model, opened `<think>`.
+
+    Qwen3-style templates end the prompt with `<think>\n`, so the completion is
+    "reasoning\n</think>\n\nanswer": a close tag on its own line with no opener
+    before it. Small models on the same templates also glue it between draft
+    and answer with no whitespace on either side: a 1.7B model answered "hi"
+    with "Hey! How's it going?</think>Hi there. ...". A tag
+    inside code, or one set off by spaces in prose ("</think> is the closing
+    tag"), is user text.
+    """
+    if "<think>" in text:
+        return None
+    pos = 0
+    while (pos := text.find("</think>", pos)) >= 0:
+        end = pos + len("</think>")
+        own_line = (pos == 0 or text[pos - 1] == "\n") and (
+            end == len(text) or text[end] == "\n")
+        glued = (pos > 0 and not text[pos - 1].isspace()
+                 and end < len(text) and not text[end].isspace())
+        if (own_line or glued) and not _open_code(text[:pos].rstrip()):
+            return text[end:].strip(), text[:pos].strip()
+        pos = end
+    return None
+
+
+def _reasoning_content(text: str, separate: bool, *, final: bool = True,
+                       template_open: bool = False) -> tuple[str, str]:
     """Normalize envelope tags, preserving tags in examples and code.
 
     Streaming holds ambiguous prefixes/suffixes until their role is known.
     Only a leading complete block is reasoning; interior pairs are user text.
+    `template_open` says this lane's template opens the reasoning block, so a
+    stream holds its text until the close tag shows where the answer begins.
     """
     thinking = ""
     stripped = text.lstrip()
+    if not separate:
+        split = _template_opened_split(text)
+        if split is not None:
+            return split[0] if final else split[0].rstrip(), split[1]
+        if template_open and not final:
+            return "", ""
     if stripped.startswith("<think>"):
         end = stripped.find("</think>", len("<think>"))
         if end >= 0:
@@ -126,6 +272,12 @@ def _reasoning_content(text: str, separate: bool, *, final: bool = True) -> tupl
 class OpenAIWire:
     wire = "openai"
     effort_decision: dict | None = None
+    prefill_timeout_s: float | None = None
+    # Set from the backend's declared tool capability (ONE_PROVIDER_TOOLS).
+    chat_only: bool = False
+
+    def _shape_key(self) -> str:
+        return f"{self.base_url}|{self.model}"
 
     def __init__(self, base_url: str, model: str, api_key: str = "",
                  timeout: float = 600.0, extra_body: dict | None = None,
@@ -147,6 +299,14 @@ class OpenAIWire:
             else None
         )
         self.request_gate = None
+        # Set once an answer shows the chat template opened the reasoning block.
+        self.template_opens_think = _shape_known("template_opens_think", self._shape_key())
+        # Set once the server has split reasoning into its own field. Such a
+        # server (SGLang, qwen3 parser) returns a reply cut off before the
+        # close tag with all of the reasoning in `content`, and that text is
+        # thinking, never an answer.
+        self.splits_reasoning = _shape_known("splits_reasoning", self._shape_key())
+        self._streamed_split = False
         self.reject_redirects = False
         # Counted rather than swallowed: a lane that only answers on the second
         # sample is a real quality signal, and a bench that hides the retry
@@ -200,6 +360,10 @@ class OpenAIWire:
             "messages": self.convert_messages(messages),
             "stream": on_delta is not None,
         }
+        if on_delta is not None:
+            # SGLang streams no usage frame unless asked (checked against a
+            # live server), and without usage the context tracker only estimates.
+            body["stream_options"] = {"include_usage": True}
         # Sent only when configured, so the provider's default for the model
         # applies. Greedy 0.0 at 50K+ tokens of context is a prime suspect for
         # the repetition loops seen on DeepSeek.
@@ -209,13 +373,17 @@ class OpenAIWire:
         # model's own maximum, which grows with the model and not with us.
         if max_tokens is not None:
             body["max_tokens"] = max_tokens
-        if tools:
+        if tools and not self.chat_only:
             body["tools"] = tools
             body["tool_choice"] = "auto"
         body.update(self.extra_body)
         from onecli import config
         config.validate_model("", self.base_url, body["model"])
-        if tools == []:
+        if self.chat_only:
+            # Omit tools entirely, including any injected by provider defaults.
+            for key in ("tools", "tool_choice", "functions", "function_call"):
+                body.pop(key, None)
+        elif tools == []:
             # An explicitly empty capability list is a request-local ban
             # (assessment/final steps), including with tool-bearing history.
             # Provider defaults must not turn it back into an automatic call.
@@ -228,8 +396,33 @@ class OpenAIWire:
         data = (self._post(body) if on_delta is None else stream_with_idle_retry(
             lambda delta: self._stream(body, delta), on_delta, self._count_idle_retry))
         turn = self._to_turn(data)
+        split = (self._streamed_split if on_delta is not None
+                 else bool(((data.get("choices") or [{}])[0].get("message") or {})
+                           .get("reasoning_content")))
+        if split:
+            if not self.splits_reasoning:
+                self.splits_reasoning = True
+                _remember_shape("splits_reasoning", self._shape_key())
+        elif (turn.text and self._unclosed_thinking(
+                turn.finish_reason, turn.thinking, turn.tool_calls)):
+            turn.thinking, turn.text, turn.cut_thinking = turn.text, "", True
+        if tools and not turn.tool_calls and "<tool_call>" in turn.text:
+            turn.text, turn.tool_calls = _text_tool_calls(turn.text, tools)
         turn.request_effort = effort_observation(body, "openai")
         return turn
+
+    def _thinking_off(self) -> bool:
+        kwargs = self.extra_body.get("chat_template_kwargs")
+        return isinstance(kwargs, dict) and kwargs.get("enable_thinking") is False
+
+    def _holds_text(self) -> bool:
+        """A server that parses reasoning into its own field sends a reply cut
+        off before the close tag with the reasoning in `content`."""
+        return self.splits_reasoning and not self._thinking_off()
+
+    def _unclosed_thinking(self, finish_reason, thinking, tool_calls) -> bool:
+        return bool(self._holds_text() and finish_reason in ("length", "max_tokens")
+                    and not thinking and not tool_calls)
 
     def chat_json(self, messages, tools=None, **kwargs) -> Turn:
         """Request JSON without leaking assessment formatting into later turns."""
@@ -275,10 +468,12 @@ class OpenAIWire:
 
         out: list[dict] = []
         for m in wire_messages:
-            msg = m
+            # Canonical session receipts stay local, including on summaries.
+            msg = {k: v for k, v in m.items()
+                   if k not in ('_source_versions', '_artifact_changes')}
             content = m.get("content")
             if isinstance(content, list) and media.blocks_of(content):
-                msg = {**m, "content": [self._block(b) for b in content]}
+                msg = {**msg, "content": [self._block(b) for b in content]}
             if msg.get("role") == "tool" and "name" in msg:
                 msg = {k: v for k, v in msg.items() if k != "name"}
             out.append(msg)
@@ -383,7 +578,10 @@ class OpenAIWire:
             method="POST",
         )
         try:
-            with self._open(req) as resp:
+            prompt_tokens = estimate_prompt_tokens(req.data or b"")
+            first = min(self.timeout, first_frame_seconds(
+                prompt_tokens, getattr(self, "prefill_timeout_s", None)))
+            with self._open(req, timeout=first) as resp:
                 return json.loads(resp.read().decode("utf-8", "replace"))
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace")[:800]
@@ -413,6 +611,9 @@ class OpenAIWire:
             raise ProviderError(f"HTTP {exc.code} from {self._url()}: {http_error_detail(detail)}") from exc
         except (urllib.error.URLError, OSError, TimeoutError,
                 http.client.HTTPException) as exc:
+            stalled = idle_error(exc, first, prompt_tokens)
+            if stalled is not None:
+                raise stalled from exc
             raise ProviderError(f"cannot reach {self._url()}: {exc}") from exc
         except ValueError as exc:
             raise ProviderError(f"non-JSON reply from {self._url()}: {exc}") from exc
@@ -437,6 +638,7 @@ class OpenAIWire:
         text_parts: list[str] = []
         thinking_parts: list[str] = []
         emitted_text = ""
+        self._streamed_split = False
         emitted_thinking = ""
         # Fragments arrive index-keyed and out of any useful order, and the
         # arguments of one call are split across frames as partial JSON, so the
@@ -447,10 +649,18 @@ class OpenAIWire:
         done: list[bool] = []
 
         idle = stream_idle_seconds()
+        prompt_tokens = estimate_prompt_tokens(req.data or b"")
+        first = min(self.timeout, first_frame_seconds(
+            prompt_tokens, getattr(self, "prefill_timeout_s", None)))
         try:
-            with self._open(req, timeout=min(self.timeout, idle)) as resp:
+            with self._open(req, timeout=first) as resp:
                 for frame in sse_payloads(resp, idle_seconds=idle,
                                           content_seconds=stream_content_seconds(),
+                                          total_seconds=stream_total_seconds(),
+                                          first_frame=(first, prompt_tokens),
+                                          on_line=getattr(on_delta, "wire_activity", None),
+                                          on_first_line=lambda: set_read_timeout(
+                                              resp, min(self.timeout, idle)),
                                           on_done=lambda: done.append(True)):
                     if frame.get("usage"):
                         usage = frame["usage"]
@@ -461,6 +671,8 @@ class OpenAIWire:
                         chunk, block_thinking = split_content(delta.get("content"))
                         if chunk:
                             text_parts.append(chunk)
+                        if delta.get("reasoning_content"):
+                            self._streamed_split = True
                         reasoning = (delta.get("reasoning_content")
                                      or delta.get("reasoning")
                                      or delta.get("thinking")
@@ -469,13 +681,20 @@ class OpenAIWire:
                             thinking_parts.append(reasoning)
                             on_delta("thinking", reasoning)
                         clean, inband = _reasoning_content(
-                            "".join(text_parts), bool(thinking_parts), final=False)
+                            "".join(text_parts), bool(thinking_parts), final=False,
+                            template_open=self.template_opens_think)
                         if inband[len(emitted_thinking):]:
                             on_delta("thinking", inband[len(emitted_thinking):])
                         emitted_thinking = inband
-                        if clean[len(emitted_text):]:
+                        if body.get("tools"):
+                            clean = _hold_tool_markup(clean)
+                        # Held until the server has split off reasoning: on
+                        # a splitting server, text before any reasoning may
+                        # be a reasoning block that never closes.
+                        if (clean[len(emitted_text):]
+                                and not (self._holds_text() and not thinking_parts)):
                             on_delta("text", clean[len(emitted_text):])
-                        emitted_text = clean
+                            emitted_text = clean
                         for frag in delta.get("tool_calls") or []:
                             self._merge_tool_fragment(fragments, frag)
                             piece = (frag.get("function") or {}).get("arguments")
@@ -500,6 +719,13 @@ class OpenAIWire:
                 trimmed = self._drop_sampling(body, detail, self.extra_body)
                 if trimmed is not None:
                     return self._stream(trimmed, on_delta, retried="sampling")
+            # Asked for usage; a server that rejects the field (400, or 422 from
+            # strict validation) still answers without it.
+            if (exc.code in (400, 422) and "stream_options" in body
+                    and "stream_options" in detail and "stream_options" not in self.extra_body
+                    and not (text_parts or thinking_parts or fragments)):
+                trimmed = {k: v for k, v in body.items() if k != "stream_options"}
+                return self._stream(trimmed, on_delta, retried=retried or "stream_options")
             wait = self._transient_wait(exc, attempt, detail)
             # Same rule as the resample above: nothing may be replayed once a
             # token has reached the caller, or the reader sees half the answer
@@ -518,7 +744,7 @@ class OpenAIWire:
             raise truncated(self._url()) from exc
         except (urllib.error.URLError, OSError, TimeoutError,
                 http.client.HTTPException) as exc:
-            stalled = idle_error(exc, idle)
+            stalled = idle_error(exc, first, prompt_tokens)
             if stalled is not None:
                 raise stalled from exc
             raise ProviderError(f"cannot reach {self._url()}: {exc}") from exc
@@ -540,9 +766,19 @@ class OpenAIWire:
         if not (finish_reason or done):
             raise truncated(self._url())
         clean, inband = _reasoning_content("".join(text_parts), bool(thinking_parts))
+        if inband and not thinking_parts and "<think>" not in "".join(text_parts):
+            # Learned from this answer: later steps hold text until the close tag.
+            if not self.template_opens_think:
+                self.template_opens_think = True
+                _remember_shape("template_opens_think", self._shape_key())
         if inband[len(emitted_thinking):]:
             on_delta("thinking", inband[len(emitted_thinking):])
-        if clean[len(emitted_text):]:
+        if (body.get("tools") and not fragments
+                and _text_tool_calls(clean, body["tools"])[1]):
+            clean = _hold_tool_markup(clean)
+        if self._unclosed_thinking(finish_reason, thinking_parts, fragments):
+            on_delta("thinking", clean)
+        elif clean[len(emitted_text):]:
             on_delta("text", clean[len(emitted_text):])
         message: dict = {"content": "".join(text_parts)}
         if thinking_parts:
@@ -611,13 +847,13 @@ class OpenAIWire:
     @response_shapes
     def _to_turn(data: dict) -> Turn:
         if not isinstance(data, dict):
-            raise ProviderError(f"reply is not a JSON object: {json.dumps(data)[:400]}")
+            raise ProviderResponseError(f"reply is not a JSON object: {json.dumps(data)[:400]}")
         choices = data.get("choices") or []
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-            raise ProviderError(f"reply had no choices: {json.dumps(data)[:400]}")
+            raise ProviderResponseError(f"reply had no choices: {json.dumps(data)[:400]}")
         msg = choices[0].get("message") or {}
         if not isinstance(msg, dict):
-            raise ProviderError("reply message must be an object")
+            raise ProviderResponseError("reply message must be an object")
 
         calls = []
         for tc in msg.get("tool_calls") or []:

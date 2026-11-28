@@ -15,6 +15,9 @@ class TurnFeedback:
         self.buffer = b''
         self.closed = False
         self.pending = []
+        # Received human corrections stay verbatim for this run, including
+        # after acknowledgment; a model summary cannot replace them.
+        self.requests = []
         self.eof = False
 
     def consume(self, history, *, acknowledge=True):
@@ -46,7 +49,9 @@ class TurnFeedback:
                     continue
             except (ValueError, UnicodeError):
                 continue
-            history.append({'role': 'user', 'content': message['text']})
+            request = {'role': 'user', 'content': message['text']}
+            history.append(request)
+            self.requests.append(dict(request))
             changed = True
             self.pending.append(message['id'])
         if acknowledge:

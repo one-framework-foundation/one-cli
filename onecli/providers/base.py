@@ -9,6 +9,7 @@ import time
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import Callable
+from urllib.error import HTTPError, URLError
 
 from onecli import __version__, lanehealth
 
@@ -57,10 +58,18 @@ class Turn:
     # passed back to the API" when a tool turn's reasoning is dropped
     # A wire that needs nothing echoed leaves it empty.
     echo: dict = field(default_factory=dict)
+    # Reasoning cut off before its close tag, moved out of `text`: the turn is
+    # unfinished, not empty, and is retried on the cut-off bound.
+    cut_thinking: bool = False
 
 
 class ProviderError(RuntimeError):
     """A transport or protocol failure. Never raised for a model simply saying no."""
+    partial_text: str = ""
+
+
+class ProviderResponseError(ProviderError):
+    """The provider replied with an invalid or error response."""
 
 
 def http_error_detail(detail: str) -> str:
@@ -122,6 +131,20 @@ OnDelta = Callable[[str, str], None]
 # abandoned, rather than leaving the run waiting on a socket forever.
 STREAM_IDLE_SECONDS = 120.0
 STREAM_CONTENT_SECONDS = 600.0
+# A third limit guards the one failure the idle and content limits cannot see:
+# a stream that keeps emitting genuine content frames steadily but never ends.
+# Both limits above reset on every content frame, so a model that produces
+# tokens without pause runs for as long as it keeps producing - a single call
+# ran past 800s on a local backend while every frame looked healthy, and the
+# turn-level wall-clock budget cannot interrupt it because that check only runs between
+# steps. STREAM_TOTAL_SECONDS caps the wall-clock duration of one streaming
+# call from its first frame; past it the call is abandoned with a clear error
+# rather than left to run silently to the turn budget. It is not retried: a
+# re-send reads the whole prompt again and would only hit the cap a second
+# time. The default is deliberately generous - longer than the content limit
+# and the prefill cap - so it clips only a runaway generation, never ordinary
+# long reasoning.
+STREAM_TOTAL_SECONDS = 1800.0
 
 
 def _env_seconds(name: str, default: float) -> float:
@@ -144,14 +167,96 @@ def stream_content_seconds() -> float:
                stream_idle_seconds())
 
 
+def stream_total_seconds() -> float:
+    """Total per-call wall-clock cap, overridable with ONECLI_STREAM_TOTAL_TIMEOUT.
+
+    Kept at or above the content limit: a cap below it could abandon a stream
+    the content limit considers healthy on its very first stall."""
+    return max(_env_seconds("ONECLI_STREAM_TOTAL_TIMEOUT", STREAM_TOTAL_SECONDS),
+               stream_content_seconds())
+
+
+# Before the first frame the server is reading the prompt (prefill), and that
+# time grows with the prompt: an 84K-token prompt took about 2.5 min on a local
+# SGLang server, so a flat 120s limit abandoned every attempt. The wait for the
+# first frame therefore scales with the request size, at a deliberately low
+# prefill rate, between the idle limit and FIRST_FRAME_CAP_SECONDS. A hosted
+# provider answers long before the budget, so the only cost is a slower verdict
+# on a dead server. ONECLI_PREFILL_TPS declares a lane's measured rate.
+PREFILL_TOKENS_PER_SECOND = 250.0
+FIRST_FRAME_CAP_SECONDS = 1200.0
+# Characters per token for the size estimate: JSON-serialised chat is denser
+# than prose, and an overestimate only lengthens the wait.
+CHARS_PER_TOKEN = 3.0
+
+
+def prefill_tokens_per_second() -> float:
+    return _env_seconds("ONECLI_PREFILL_TPS", PREFILL_TOKENS_PER_SECOND)
+
+
+def estimate_prompt_tokens(body: object) -> int:
+    """Tokens in a serialised request body; a streamed body counts as none."""
+    size = len(body) if isinstance(body, (bytes, str)) else 0
+    return int(size / CHARS_PER_TOKEN)
+
+
+def first_frame_seconds(prompt_tokens: int, configured: float | None = None) -> float:
+    """How long to wait for the first byte of a reply to a prompt this size."""
+    if configured is not None:
+        return configured
+    floor = stream_idle_seconds()
+    scaled = prompt_tokens / prefill_tokens_per_second()
+    return max(floor, min(scaled, FIRST_FRAME_CAP_SECONDS))
+
+
+def set_read_timeout(resp: object, seconds: float) -> None:
+    """Shorten a streaming response's socket timeout once the first frame is in.
+
+    urllib exposes the socket only through private attributes; when they are
+    missing the response keeps its open-time timeout, which errs long."""
+    sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+    if sock is not None:
+        sock.settimeout(seconds)
+
+
 class StreamIdle(ProviderError):
-    """The stream stopped carrying content. "timed out" keeps it transient."""
+    """The stream stopped carrying content. "timed out" keeps it transient.
+
+    `no_retry` marks a stall that re-sending cannot cure: a first frame that
+    did not arrive inside a budget already scaled to a large prompt, where a
+    retry would only read the whole prompt again from zero."""
+
+    def __init__(self, message: str, no_retry: bool = False):
+        super().__init__(message)
+        self.no_retry = no_retry
+        self.waited = 0.0
+
+
+class PrefillTimeout(StreamIdle):
+    """The model sent no first response within its prefill budget."""
 
 
 class StreamTruncated(ProviderError):
     """The stream closed without a terminal marker ([DONE], finish_reason,
     message_stop): what arrived is a fragment, never an answer. "stream
     truncated" keeps it transient, so the fallback chain may carry the turn."""
+
+
+def failure_metadata(error: ProviderError) -> dict:
+    """Describe a terminal provider failure without copying upstream text."""
+    cause: BaseException | None = error
+    while cause is not None:
+        if isinstance(cause, HTTPError):
+            return {"stage": "provider_http", "http_status": cause.code}
+        if isinstance(cause, (StreamIdle, StreamTruncated)):
+            return {"stage": "provider_prefill" if isinstance(cause, PrefillTimeout)
+                    else "provider_stream"}
+        if isinstance(cause, (URLError, OSError)):
+            return {"stage": "provider_transport"}
+        if isinstance(cause, (ProviderResponseError, json.JSONDecodeError)):
+            return {"stage": "provider_response"}
+        cause = cause.__cause__
+    return {"stage": "provider_request"}
 
 
 def truncated(url: str) -> StreamTruncated:
@@ -164,13 +269,30 @@ def truncated(url: str) -> StreamTruncated:
 MAX_IDLE_RETRIES = 2
 
 
-def idle_error(exc: BaseException, idle_seconds: float) -> StreamIdle | None:
+def first_frame_stall(waited: float, prompt_tokens: int) -> StreamIdle:
+    """The stall raised when no first frame arrived within `waited` seconds."""
+    message = (f"stream idle: no response for {waited:.0f}s "
+               f"(socket timed out before the first frame, ~{prompt_tokens} "
+               "prompt tokens)")
+    if waited <= stream_idle_seconds():
+        error = PrefillTimeout(message)
+        error.waited = waited
+        return error
+    error = PrefillTimeout(
+        f"{message}; not retried: the budget was already scaled to the prompt "
+        "size and a re-send reads the whole prompt again; for a slower "
+        "server set ONECLI_PREFILL_TPS lower or ONECLI_STREAM_IDLE_TIMEOUT higher", no_retry=True)
+    error.waited = waited
+    return error
+
+
+def idle_error(exc: BaseException, waited: float,
+               prompt_tokens: int = 0) -> StreamIdle | None:
     """A StreamIdle for a socket timeout raised while opening the stream."""
     if isinstance(exc, StreamIdle):
         return exc
     if isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError):
-        return StreamIdle(f"stream idle: no response for {idle_seconds:.0f}s "
-                          "(socket timed out before the first frame)")
+        return first_frame_stall(waited, prompt_tokens)
     return None
 
 
@@ -191,12 +313,16 @@ def stream_with_idle_retry(run: Callable[[OnDelta], dict], on_delta: OnDelta,
                 shown.append(kind)
             on_delta(kind, chunk)
 
+        activity = getattr(on_delta, "wire_activity", None)
+        if activity is not None:
+            setattr(tracked, "wire_activity", activity)
+
         try:
             return run(tracked)
         except (StreamIdle, StreamTruncated) as exc:
-            if shown or attempt == MAX_IDLE_RETRIES:
-                raise type(exc)(f"{exc}; gave up after {attempt + 1} "
-                                f"attempt(s)") from exc
+            if shown or attempt == MAX_IDLE_RETRIES or getattr(exc, "no_retry", False):
+                exc.args = (f"{exc}; gave up after {attempt + 1} attempt(s)",)
+                raise
             if on_retry is not None:
                 on_retry()
     raise AssertionError("unreachable")
@@ -211,8 +337,12 @@ def _carries_content(frame: dict) -> bool:
 
 def sse_payloads(lines: Iterable[bytes | str], idle_seconds: float | None = None,
                  content_seconds: float | None = None,
+                 total_seconds: float | None = None,
                  clock: Callable[[], float] = time.monotonic,
-                 on_done: Callable[[], None] | None = None) -> Iterator[dict]:
+                 on_done: Callable[[], None] | None = None,
+                 first_frame: tuple[float, int] | None = None,
+                 on_first_line: Callable[[], None] | None = None,
+                 on_line: Callable[[], None] | None = None) -> Iterator[dict]:
     """Yield the decoded JSON of every `data:` line, stopping at `[DONE]`.
 
     Comment lines, blank keepalives and `event:` lines are skipped rather than
@@ -223,11 +353,21 @@ def sse_payloads(lines: Iterable[bytes | str], idle_seconds: float | None = None
 
     With `idle_seconds`, a socket read timeout becomes StreamIdle. With
     `content_seconds`, a stream that keeps the line alive with keepalives but
-    sends no content frame for that long raises StreamIdle too. `on_done` is
+    sends no content frame for that long raises StreamIdle too. With
+    `total_seconds`, a stream that keeps producing content frames but never
+    ends is abandoned once its total wall-clock duration from the first frame
+    exceeds that cap - the one runaway the idle and content limits cannot see,
+    because both reset on every content frame. It is raised no_retry: a re-send
+    reads the whole prompt again and would only hit the same cap. `on_done` is
     called when `[DONE]` arrives, so a wire can tell a finished stream from one
-    whose connection simply closed.
+    whose connection simply closed. `first_frame` is (seconds waited, prompt
+    tokens) for a timeout before any line, which is a prefill stall rather than
+    a stalled stream; `on_first_line` runs when the first line arrives, so the
+    wire can drop the socket timeout from the prefill budget to the idle limit.
     """
     last_content = clock()
+    stream_started = clock()
+    started = False
     stream = iter(lines)
     while True:
         try:
@@ -237,8 +377,16 @@ def sse_payloads(lines: Iterable[bytes | str], idle_seconds: float | None = None
         except TimeoutError as exc:
             if idle_seconds is None:
                 raise
+            if not started and first_frame is not None:
+                raise first_frame_stall(*first_frame) from exc
             raise StreamIdle(f"stream idle: no data for {idle_seconds:.0f}s "
                              "(socket read timed out)") from exc
+        if not started:
+            started = True
+            if on_first_line is not None:
+                on_first_line()
+        if on_line is not None:
+            on_line()
         text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
         line = text.strip()
         parsed = None
@@ -252,6 +400,11 @@ def sse_payloads(lines: Iterable[bytes | str], idle_seconds: float | None = None
                 parsed = json.loads(payload)
             except ValueError as exc:
                 raise ProviderError(f"malformed SSE payload ({exc}): {payload[:400]}") from exc
+        if total_seconds is not None and clock() - stream_started > total_seconds:
+            raise StreamIdle(
+                f"stream over budget: still producing after {total_seconds:.0f}s "
+                "total; the per-call wall-clock cap was reached "
+                "(ONECLI_STREAM_TOTAL_TIMEOUT)", no_retry=True)
         if parsed is not None and not (isinstance(parsed, dict)
                                        and not _carries_content(parsed)):
             last_content = clock()
@@ -303,5 +456,5 @@ def response_shapes(fn):
         try:
             return fn(*args, **kwargs)
         except (AttributeError, TypeError, KeyError, IndexError, ValueError) as exc:
-            raise ProviderError("malformed provider response") from exc
+            raise ProviderResponseError("malformed provider response") from exc
     return checked

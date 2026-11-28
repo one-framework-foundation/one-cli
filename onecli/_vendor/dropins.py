@@ -126,7 +126,7 @@ def parse_env_file(path) -> dict:
     """A KEY=VALUE drop-in as a dict. Unreadable file -> {} (never raises)."""
     out: dict = {}
     try:
-        text = Path(path).read_text()
+        text = Path(path).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return out
     for raw in text.splitlines():
@@ -203,23 +203,36 @@ def _http_json(url: str, timeout: float, headers: dict | None = None):
     Returns ``(parsed, failure)``: exactly one side is None. ``failure`` is
     ``"conn"`` when the request never got an HTTP answer at all - DNS failure,
     connection refused, timed out - which is the caller's cue that a second
-    request to the same host would just pay the same wait again.
+    request to the same host would just pay the same wait again, and
+    ``"timeout"`` when the host accepted the connection or the wait ran out
+    without a verdict: a slow route, not an absent host. A 2xx whose
+    body is not JSON (SGLang's ``/health`` answers 200 with an empty body) is
+    an answer, not a connection failure: ``(None, None)``.
     """
     try:
         req = urllib.request.Request(url, headers=headers or {})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             if resp.status // 100 != 2:
                 return None, None
-            return json.loads(resp.read().decode("utf-8", "replace")), None
+            body = resp.read()
     except urllib.error.HTTPError:
         # An HTTP answer (404, 403, 500) is the server speaking: the host is
         # up and the next request deserves its own chance to be answered.
         return None, None
-    except (urllib.error.URLError, OSError, ValueError, TimeoutError,
-            http.client.HTTPException):
+    except TimeoutError:
+        return None, "timeout"
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, TimeoutError):
+            return None, "timeout"
+        return None, "conn"
+    except (OSError, ValueError, http.client.HTTPException):
         # HTTPException: something answered, but not in HTTP (BadStatusLine,
         # IncompleteRead) - as unreachable as no answer at all.
         return None, "conn"
+    try:
+        return json.loads(body.decode("utf-8", "replace")), None
+    except ValueError:
+        return None, None
 
 
 # base -> the model ids that endpoint listed at its last presence probe, or
@@ -309,8 +322,11 @@ def probe_present(lane: dict, timeout: float = PRESENCE_TIMEOUT, *,
 
     root = base[: -len("/v1")] if base.endswith("/v1") else base
 
-    verdict, conn_failed = _http_json(f"{root}/health", timeout)
-    if conn_failed:
+    # A /health that times out is slow, not gone: SGLang's /health runs a
+    # generation check and takes a second or two while the scheduler is busy.
+    # Only a connection-level failure skips the /models leg.
+    verdict, health_failed = _http_json(f"{root}/health", timeout)
+    if health_failed == "conn":
         _probe_dead(base, now)
         return False
     if isinstance(verdict, dict) and str(verdict.get("health", "")) == "unhealthy":
@@ -322,8 +338,11 @@ def probe_present(lane: dict, timeout: float = PRESENCE_TIMEOUT, *,
         # absence: the server answered /health over HTTP, and that is the
         # whole question. A listing at /v1/models, where the server has one,
         # only feeds `model_presence`; its absence changes nothing.
-        listing, _ = _http_json(f"{root}/v1/models", timeout,
-                                _auth_headers(lane))
+        listing, listing_failed = _http_json(f"{root}/v1/models", timeout,
+                                             _auth_headers(lane))
+        if health_failed and listing_failed:
+            _probe_dead(base, now)
+            return False
         _LISTING_CACHE[base] = _listed_ids(listing)
         _PRESENCE_CACHE[base] = (True, now + PRESENCE_CACHE_TTL, now)
         return True
@@ -536,12 +555,20 @@ def key_for(env: dict, wire: str) -> str:
     return ""
 
 
-def read(path) -> dict | None:
+def provider_disabled(path, env: dict[str, str]) -> bool:
+    reason = (env.get("ONE_PROVIDER_DISABLED") or "").strip()
+    if reason:
+        logger.info("ignoring disabled provider %s: %s", Path(path).name, reason)
+    return bool(reason)
+
+
+def read(path, *, keep_unavailable_role: bool = False) -> dict | None:
     """One drop-in, or None if it names no usable endpoint.
 
     Returns: name, base, model, key, params, headers, wire
     ("openai"|"anthropic"), paid, presence ("always"|"intermittent"), label,
-    source (the file it came from).
+    source (the file it came from). Explicit selection can retain a valid
+    unavailable role with an empty model id for its declared fallback.
     """
     env = parse_env_file(path)
     src = env.get("ONE_PROVIDER_SOURCE")
@@ -552,10 +579,7 @@ def read(path) -> dict | None:
         base_env.update(env)
         env = base_env
 
-    disabled = (env.get("ONE_PROVIDER_DISABLED") or "").strip()
-    if disabled:
-        logger.info("ignoring disabled provider %s: %s", Path(path).name,
-                    disabled)
+    if provider_disabled(path, env):
         return None
 
     model = env.get("ONE_PROVIDER_MODEL") or env.get("ANTHROPIC_MODEL")
@@ -576,10 +600,10 @@ def read(path) -> dict | None:
         if not url:
             return None
         served = relay_served(url)
-        if served is None:
+        if served is None and not keep_unavailable_role:
             return None
-        model = served["model"]
-    if not model or not url:
+        model = served["model"] if served else ""
+    if not url or (not model and not (role and keep_unavailable_role)):
         return None
 
     key = key_for(env, wire)

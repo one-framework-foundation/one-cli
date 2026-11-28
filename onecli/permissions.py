@@ -79,7 +79,7 @@ from onecli.guard import Verdict
 # Claude's tool vocabulary -> ours. The reverse of guard.TOOL_NAME_MAP, plus
 # our own names, so both spellings resolve to one canonical key.
 CANONICAL: dict[str, str] = {
-    "bash": "bash", "read": "read", "write": "write", "edit": "edit",
+    "bash": "bash", "powershell": "powershell", "read": "read", "write": "write", "edit": "edit",
     "ls": "ls", "glob": "glob", "grep": "grep",
     # Claude spells the web tools without the underscore, so both spellings
     # fold onto ours - otherwise `--disallowed-tools WebFetch` matches nothing
@@ -99,6 +99,7 @@ COVERED_BY: dict[str, frozenset[str]] = {
     "write": frozenset({"edit"}),
     "edit": frozenset({"read"}),
     "job_start": frozenset({"bash"}),
+    "powershell": frozenset({"bash"}),
     # A program is not a command line, so no `Bash(...)` clause can match it;
     # only a bare `Bash` rule does. Any active rule also confines the program
     # (codemode.confinement_reason), and its own shell calls are gated singly.
@@ -107,7 +108,7 @@ COVERED_BY: dict[str, frozenset[str]] = {
 
 # Which single argument a clause is matched against, per called tool.
 CLAUSE_ARG: dict[str, str] = {
-    "bash": "command", "job_start": "command",
+    "bash": "command", "job_start": "command", "powershell": "command",
     "read": "path", "write": "path", "edit": "path",
     "ls": "path", "glob": "path", "grep": "path",
     "web_fetch": "url", "web_search": "query",
@@ -175,11 +176,38 @@ def _glob_to_regex(pattern: str) -> re.Pattern:
     return re.compile("^" + "".join(out) + "$")
 
 
+_SEP = os.sep
+
+
+def _slashed(path: str) -> str:
+    """Windows paths carry `\\`, but the glob grammar only knows `/`.
+
+    Unnormalized, `src\\**\\config.py` needs at least one directory and `*`
+    crosses `\\`, so a deny rule failed open on Windows."""
+    return path.replace(_SEP, "/") if _SEP != "/" else path
+
+
+def _path_matches(anchored: str, target: str) -> bool:
+    return _glob_to_regex(_slashed(anchored)).match(_slashed(target)) is not None
+
+
+def _windows_clause(clause: str, windows: bool) -> str:
+    """On Windows, read `\\` as a separator and drop slashes written before a
+    drive: `/C:\\x/**` names `C:/x/**`. Kept as `/C:...` the prefix never
+    resolved, so an absolute deny rule matched nothing (fail-open)."""
+    if not windows:
+        return clause
+    clause = clause.replace("\\", "/")
+    if re.match(r"/+[A-Za-z]:/", clause):
+        clause = clause.lstrip("/")
+    return clause
+
+
 def _anchor(clause: str, workspace: str) -> str:
     """Resolve the literal prefix, retaining wildcards for policy matching."""
     if clause.startswith("//"):
         clause = "/" + clause[2:].lstrip("/")
-    clause = os.path.expanduser(clause)
+    clause = _windows_clause(os.path.expanduser(clause), os.name == "nt")
     # Normalize only literal components; glob components are not paths.
     parts = clause.split("/")
     first = next((i for i, part in enumerate(parts) if "*" in part or "?" in part), len(parts))
@@ -199,9 +227,24 @@ def resolve_path(workspace: str, path: str) -> str:
     descriptor-relative no-follow traversal to avoid symlink swap races.
     """
     p = os.path.expanduser(str(path))
+    if "\x00" in p:
+        # POSIX realpath raises on NUL; Windows realpath does not, so without
+        # this check RootsGuard allowed `a\x00b` there (fail-open).
+        raise ValueError("embedded null byte")
     if not os.path.isabs(p):
         p = os.path.join(os.path.abspath(workspace), p)
     return os.path.realpath(p)
+
+
+def within(root: str, target: str) -> bool:
+    """True when target is root or below it. Compares by path components, so
+    it holds for either separator and, on Windows, ignores case."""
+    root, target = os.path.normcase(root), os.path.normcase(target)
+    try:
+        return os.path.commonpath([root, target]) == os.path.commonpath([root])
+    except ValueError:
+        # Different drives, or one absolute and one relative.
+        return False
 
 
 @dataclass
@@ -264,7 +307,7 @@ class Rule:
                 # A NUL byte names no file. Fail closed: a deny rule matches,
                 # an allow rule does not.
                 return deny
-            return _glob_to_regex(_anchor(self.clause, workspace)).match(target) is not None
+            return _path_matches(_anchor(self.clause, workspace), target)
         if called == "web_fetch":
             return self._url_matches(value)
         return self._command_matches(value)
@@ -406,7 +449,7 @@ class RootsGuard:
         roots = self.roots + (self.read_roots if not mutating and tool not in {"write", "edit"} else [])
         for root in roots:
             root = os.path.realpath(root)
-            if target == root or target.startswith(root.rstrip("/") + "/"):
+            if within(root, target):
                 return Verdict.allow()
         return Verdict.deny(
             f"{target} is outside the workspace and the directories added with "

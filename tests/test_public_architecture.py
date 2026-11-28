@@ -4,6 +4,7 @@ import asyncio
 import json
 import multiprocessing
 import os
+import sys
 from pathlib import Path
 import subprocess
 import threading
@@ -59,7 +60,9 @@ def test_git_undo_restores_index_and_worktree_separately(repo):
     manager = checkpoints.CheckpointManager(str(repo))
     assert manager.create_checkpoint()
     (repo / "file").write_text("agent changed\n")
-    (repo / "new staged\nfile").write_text("remove me")
+    # A newline in a name is legal on POSIX, never on Windows.
+    new = "new staged file" if sys.platform == "win32" else "new staged\nfile"
+    (repo / new).write_text("remove me")
     git(repo, "add", "-A")
     result = manager.rollback()
     assert result.success, result.error
@@ -67,7 +70,7 @@ def test_git_undo_restores_index_and_worktree_separately(repo):
     assert (repo / "file").read_text() == "unstaged\n"
     assert (repo / "untracked").read_text() == "keep untracked"
     assert "untracked" not in git(repo, "ls-files").decode()
-    assert not (repo / "new staged\nfile").exists()
+    assert not (repo / new).exists()
     assert (repo / ".git/index").read_bytes() == index_before
 
 
@@ -134,6 +137,7 @@ def test_undo_preserves_excluded_cache(nongit):
     assert (cache / "keep").read_text() == "cache"
 
 
+@pytest.mark.symlink
 def test_restore_does_not_follow_replaced_file_symlink(nongit, tmp_path):
     outside = tmp_path / "outside"
     outside.write_text("outside")
@@ -312,6 +316,7 @@ def test_git_subdirectory_refuses_undo_without_touching_siblings(repo):
     assert (repo / "file").read_text() == "sibling edit"
 
 
+@pytest.mark.symlink
 def test_non_git_parent_symlink_refuses_undo(nongit, tmp_path):
     sub = nongit / "sub"
     sub.mkdir()
@@ -330,6 +335,7 @@ def test_non_git_parent_symlink_refuses_undo(nongit, tmp_path):
     assert (nongit / "new").exists()
 
 
+@pytest.mark.symlink
 def test_non_git_symlinks_are_captured_without_reading_target(nongit, tmp_path):
     missing = tmp_path / "not-there"
     link = nongit / "link"
@@ -340,7 +346,8 @@ def test_non_git_symlinks_are_captured_without_reading_target(nongit, tmp_path):
     link.write_text("replaced")
     assert manager.rollback().success
     assert link.is_symlink()
-    assert os.readlink(link) == str(missing)
+    # Windows may hand the target back in its \\?\ long-path form; same target.
+    assert os.readlink(link).removeprefix("\\\\?\\") == str(missing)
     assert not missing.exists()
 
 

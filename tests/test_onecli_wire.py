@@ -881,3 +881,93 @@ def test_leading_close_tag_kept_without_a_reasoning_channel():
     text = "</think> is the closing tag."
     assert _reasoning_content(text, False) == (text, "")
     assert _reasoning_content(text, True)[0] == "is the closing tag."
+
+
+@pytest.mark.parametrize("content,answer,thought", [
+    # Qwen3-style template opened `<think>` in the prompt (EAGLE-4 on SGLang).
+    ('The user asked for PONG.\n</think>\n\nPONG', 'PONG', 'The user asked for PONG.'),
+    ('</think>\n\nOK', 'OK', ''),
+    # A close tag in code or mid-sentence is the answer's own text.
+    ('Use:\n```xml\n</think>\n```', 'Use:\n```xml\n</think>\n```', ''),
+    ('</think> is the closing tag.', '</think> is the closing tag.', ''),
+    # A small model glues the close tag between draft and answer.
+    ("Hey! How's it going?</think>Hi there. What's on your mind?",
+     "Hi there. What's on your mind?", "Hey! How's it going?"),
+    # Set off by spaces, or in inline code, it is still prose.
+    ('A </think> tag closes it.', 'A </think> tag closes it.', ''),
+    ('Type `x</think>y` here.', 'Type `x</think>y` here.', ''),
+])
+def test_template_opened_reasoning_is_stripped(monkeypatch, content, answer, thought):
+    from onecli.providers import openai_wire
+    turn = OpenAIWire._to_turn({'choices': [{'message': {'content': content}}]})
+    assert (turn.text, turn.thinking) == (answer, thought)
+    _stub_transport(monkeypatch, openai_wire, _sse(*[_chunk(content=c) for c in content]))
+    assert OpenAIWire('http://h:1', 'm').chat([], on_delta=lambda k, c: None).text == answer
+
+
+@pytest.fixture(autouse=True)
+def _isolated_wire_shapes(monkeypatch, tmp_path):
+    monkeypatch.setenv("ONECLI_WIRE_SHAPES", str(tmp_path / "wire-shapes.json"))
+
+
+def test_template_opened_reasoning_is_held_in_the_next_process(monkeypatch):
+    # One process per turn: the shape learned in turn 1 must hold turn 2's
+    # first streamed step, where the reasoning leaked as public answer text.
+    from onecli.providers import openai_wire
+    content = 'Reading it.\n</think>\n\nPONG'
+    _stub_transport(monkeypatch, openai_wire, _sse(*[_chunk(content=c) for c in content]))
+    OpenAIWire('http://h:1', 'm').chat([], on_delta=lambda k, c: None)
+    _stub_transport(monkeypatch, openai_wire, _sse(*[_chunk(content=c) for c in content]))
+    seen = []
+    OpenAIWire('http://h:1', 'm').chat([], on_delta=lambda k, c: seen.append((k, c)))
+    assert ''.join(c for k, c in seen if k == 'text') == 'PONG'
+    # Another endpoint has not shown the shape, so its stream is not held.
+    assert not OpenAIWire('http://other:1', 'm').template_opens_think
+
+
+def test_template_opened_reasoning_is_held_from_the_live_stream(monkeypatch):
+    from onecli.providers import openai_wire
+    wire = OpenAIWire('http://h:1', 'm')
+    content = 'Thinking about it.\n</think>\n\nPONG'
+    for _ in range(2):
+        _stub_transport(monkeypatch, openai_wire, _sse(*[_chunk(content=c) for c in content]))
+        seen = []
+        wire.chat([], on_delta=lambda k, c: seen.append((k, c)))
+    assert ''.join(c for k, c in seen if k == 'text') == 'PONG'
+
+
+_READ_TOOL = [{'type': 'function', 'function': {
+    'name': 'read', 'parameters': {'type': 'object', 'properties': {
+        'path': {'type': 'string'}, 'limit': {'type': 'integer'}}}}}]
+
+
+@pytest.mark.parametrize('content', [
+    # A server with no tool-call parser returns the call as text: Qwen XML ...
+    'Reading it.\n</think>\n\n<tool_call>\n<function=read>\n<parameter=path>\n'
+    'HEARTBEAT.md\n</parameter>\n<parameter=limit>\n5\n</parameter>\n</function>\n</tool_call>',
+    # ... or Hermes JSON.
+    '<tool_call>\n{"name": "read", "arguments": {"path": "HEARTBEAT.md", "limit": 5}}\n</tool_call>',
+])
+def test_text_tool_call_becomes_a_real_call(monkeypatch, content):
+    from onecli.providers import openai_wire
+    streamed = []
+    _stub_transport(monkeypatch, openai_wire, _sse(*[_chunk(content=c) for c in content]))
+    turn = OpenAIWire('http://h:1', 'm').chat(
+        [], tools=_READ_TOOL, on_delta=lambda k, c: streamed.append((k, c)))
+    assert [(c.name, c.arguments) for c in turn.tool_calls] == [
+        ('read', {'path': 'HEARTBEAT.md', 'limit': 5})]
+    assert '<tool_call>' not in turn.text and 'tool_call' not in ''.join(
+        c for k, c in streamed if k == 'text')
+
+
+def test_text_tool_call_for_an_unoffered_tool_is_still_a_call(monkeypatch):
+    from onecli.providers import openai_wire
+    content = ('Reading.\n\n<tool_call>\n<function=read_file>\n<parameter=file_path>\n'
+               'HEARTBEAT.md\n</parameter>\n</function>\n</tool_call>')
+    streamed = []
+    _stub_transport(monkeypatch, openai_wire, _sse(*[_chunk(content=c) for c in content]))
+    turn = OpenAIWire('http://h:1', 'm').chat(
+        [], tools=_READ_TOOL, on_delta=lambda k, c: streamed.append((k, c)))
+    assert [(c.name, c.arguments) for c in turn.tool_calls] == [
+        ('read_file', {'file_path': 'HEARTBEAT.md'})]
+    assert 'tool_call' not in turn.text + ''.join(c for k, c in streamed if k == 'text')

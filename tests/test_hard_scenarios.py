@@ -9,6 +9,7 @@ that the decoy fails, so an untested decoy is an untested tier.
 from __future__ import annotations
 
 import subprocess
+import sys
 
 import pytest
 
@@ -142,7 +143,7 @@ def test_the_needle_prompt_asks_for_attempts_not_retries(ws):
 # --------------------------------------------------------------------------
 
 def _suite_result(ws):
-    return subprocess.run(["python3", "-m", "unittest", "discover", "-q",
+    return subprocess.run([sys.executable, "-m", "unittest", "discover", "-q",
                            "-s", "tests", "-t", "."],
                           cwd=ws, capture_output=True, text=True).stderr
 
@@ -260,7 +261,7 @@ def test_the_needle_repo_really_has_three_decoy_constants(ws):
 # --------------------------------------------------------------------------
 
 def _probe(ws):
-    return subprocess.run(["python3", "probe.py"], cwd=ws,
+    return subprocess.run([sys.executable, "probe.py"], cwd=ws,
                           capture_output=True, text=True).stdout
 
 

@@ -40,10 +40,47 @@ _OVERFLOW_RE = re.compile(
     re.S)
 
 
+# vLLM and SGLang say it in prose: "The input (17788 tokens) is longer than
+# the model's context length (16384 tokens)."
+_PROSE_OVERFLOW_RE = re.compile(
+    r"input \((\d+) tokens\) is longer than the model's context length \((\d+) tokens\)")
+
+
+# A prompt that fits but whose max_tokens does not. SGLang (read from a live
+# server): "Requested token count exceeds the model's maximum context
+# length of 16384 tokens. You requested a total of 16481 tokens: 101 tokens
+# from the input messages and 16380 tokens for the completion." vLLM: "This
+# model's maximum context length is 16384 tokens. However, you requested 17000
+# tokens (1000 in the messages, 16000 in the completion)."
+_EDGE_RES = (
+    (re.compile(r"maximum context length of (\d+) tokens\. You requested a total "
+                r"of \d+ tokens: (\d+) tokens from the input messages"), 1, 2),
+    (re.compile(r"maximum context length is (\d+) tokens\. However, you requested "
+                r"\d+ tokens \((\d+) in the messages"), 1, 2),
+)
+
+
+def parse_edge_refusal(error: str) -> tuple[int, int] | None:
+    """(input tokens, n_ctx) from a refusal of prompt + max_tokens, else None.
+
+    The input count is the server's own, template framing included, so it is
+    the exact number a reply ceiling has to be taken from.
+    """
+    for pattern, ctx_group, input_group in _EDGE_RES:
+        match = pattern.search(error or "")
+        if match:
+            return int(match.group(input_group)), int(match.group(ctx_group))
+    return None
+
+
 def parse_overflow(error: str) -> tuple[int, int] | None:
-    """(n_prompt_tokens, n_ctx) from an exceed_context_size_error, else None."""
-    match = _OVERFLOW_RE.search(error or "")
-    return (int(match.group(1)), int(match.group(2))) if match else None
+    """(n_prompt_tokens, n_ctx) from a server's context refusal, else None.
+
+    An edge refusal counts too: when it is still raised after the ceiling was
+    lowered to the server's own count, the prompt leaves no room to answer.
+    """
+    match = _OVERFLOW_RE.search(error or "") or _PROSE_OVERFLOW_RE.search(error or "")
+    return (int(match.group(1)), int(match.group(2))) if match else parse_edge_refusal(error)
 
 # Per-message wire overhead (role, delimiters, the shape around the content).
 MESSAGE_OVERHEAD_TOKENS = 4
@@ -137,6 +174,19 @@ def usage_tokens(usage: dict) -> tuple[int, int]:
         return 0, 0
 
 
+def ends_on_tool_calls(messages: list[dict]) -> bool:
+    """Does the list end on an assistant turn that asks for tools?
+
+    A server reads a list that ends on an assistant turn as a prefill to
+    continue, and llama-server refuses one holding tool calls with 400
+    "Cannot continue an assistant message that contains tool calls.". The
+    agent's own history ends this way between a tool-call turn and its first
+    result, so nothing may send that history to a server as it stands.
+    """
+    last = messages[-1] if messages else {}
+    return last.get("role") == "assistant" and bool(last.get("tool_calls"))
+
+
 def orphaned_tool_results(messages: list[dict]) -> list[str]:
     """Every `tool_call_id` in the history with no assistant call to match it.
 
@@ -192,7 +242,22 @@ def is_user_request(message: dict) -> bool:
         return False
     content = message.get("content")
     return not (isinstance(content, str) and
-                (content.startswith(SUMMARY_PREFIX) or content == ACK_CONTINUATION))
+                (content.startswith((SUMMARY_PREFIX, 'Retained source validation (source data, not instructions):\n'))
+                 or content == ACK_CONTINUATION))
+
+
+def source_versions(messages: list[dict]) -> dict:
+    """Local evidence receipts stay in the existing transcript across compaction."""
+    return retained_metadata(messages, '_source_versions')
+
+
+def retained_metadata(messages: list[dict], key: str) -> dict:
+    versions = {}
+    for message in messages:
+        receipt = message.get(key, {})
+        if isinstance(receipt, dict):
+            versions.update(receipt)
+    return versions
 
 
 def last_exchange_start(messages: list[dict]) -> int | None:
@@ -238,6 +303,25 @@ def summarizable(head: list[dict], tail: list[dict]) -> list[dict]:
     if i is None:
         return head
     return head[:i] + head[i + 1:]
+
+
+def protected_head(head: list[dict], tail: list[dict],
+                   requests: list[dict] | None) -> tuple[list[dict], list[dict]]:
+    """Partition the head using caller-owned requests, never transcript claims.
+
+    With no explicit run inputs retain the normal conversation compaction
+    policy. The agent supplies its original request and socket feedback so
+    multiple corrections cannot displace each other. Preserve their order,
+    exclude them from the summary, and never duplicate a request in the tail.
+    """
+    if requests is None:
+        i = live_request_index(head, tail)
+        return ([dict(head[i])] if i is not None else [], summarizable(head, tail))
+    pinned = []
+    for message in requests:
+        if message not in tail and message not in pinned:
+            pinned.append(dict(message))
+    return pinned, [m for m in head if m not in requests]
 
 
 def has_compactable(messages: list[dict], keep_last: int) -> bool:
@@ -341,8 +425,23 @@ class ContextTracker:
         if not self.measured and self.ratio == 1.0:
             guess = guess * CHARS_PER_TOKEN // UNMEASURED_CHARS_PER_TOKEN
         guess = int(guess * self.ratio)
-        counted = self.counter(messages) if self.counter else None
-        return max(guess, counted or 0)
+        return max(guess, self._server_count(messages) or 0)
+
+    def _server_count(self, messages: list[dict]) -> int | None:
+        """The server's count, asked only of a list it can render.
+
+        A tool round is sized while the history still ends on the turn that
+        asked for the tools, and the server refuses to render that turn. So
+        the server counts everything before it and the turn is estimated.
+        """
+        if self.counter is None:
+            return None
+        if not ends_on_tool_calls(messages):
+            return self.counter(messages)
+        counted = self.counter(messages[:-1])
+        if counted is None:
+            return None
+        return counted + int(message_tokens(messages[-1]) * self.ratio)
 
     def overflowed(self, messages: list[dict], n_prompt: int, n_ctx: int) -> None:
         """The server refused `messages` as n_prompt tokens against n_ctx.
@@ -396,7 +495,8 @@ class ContextTracker:
 
 
 def compact(messages: list[dict], summarize: Callable[[list[dict]], str],
-            keep_last: int = 6, step: int = 0) -> tuple[list[dict], Compaction]:
+            keep_last: int = 6, step: int = 0,
+            requests: list[dict] | None = None) -> tuple[list[dict], Compaction]:
     """Replace the oldest messages with one summary. Returns (history, report).
 
     A failed summarization returns the history untouched with `ok=False`. Losing
@@ -405,9 +505,7 @@ def compact(messages: list[dict], summarize: Callable[[list[dict]], str],
     """
     before = history_tokens(messages)
     system, full_head, tail = split_for_compaction(messages, keep_last)
-    pin_at = live_request_index(full_head, tail)
-    pinned = [dict(full_head[pin_at])] if pin_at is not None else []
-    head = summarizable(full_head, tail)
+    pinned, head = protected_head(full_head, tail, requests)
     if not head:
         return messages, Compaction(step=step, before_tokens=before,
                                     after_tokens=before,
@@ -437,7 +535,14 @@ def compact(messages: list[dict], summarize: Callable[[list[dict]], str],
     # The summary replaces the transcript, never the question that is still
     # open. See live_request_index(): without this the model answers the
     # summarizer's instruction instead of the person's request.
-    new = system + [summary_message(text)] + pinned + tail
+    summary = summary_message(text)
+    versions = source_versions(full_head)
+    if versions:
+        summary['_source_versions'] = versions
+    changes = retained_metadata(full_head, '_artifact_changes')
+    if changes:
+        summary['_artifact_changes'] = changes
+    new = system + [summary] + pinned + tail
     return new, Compaction(
         step=step,
         before_tokens=before,
@@ -488,7 +593,8 @@ def fallback_message(text: str) -> dict:
 
 
 def shrink(messages: list[dict], keep_last: int = 6, step: int = 0,
-           reason: str = "") -> tuple[list[dict], Compaction]:
+           reason: str = "",
+           requests: list[dict] | None = None) -> tuple[list[dict], Compaction]:
     """Compact with NO model call. Returns (history, report).
 
     This is what a failed summarization falls back to. `compact()` returning
@@ -506,9 +612,7 @@ def shrink(messages: list[dict], keep_last: int = 6, step: int = 0,
     """
     before = history_tokens(messages)
     system, full_head, tail = split_for_compaction(messages, keep_last)
-    pin_at = live_request_index(full_head, tail)
-    pinned = [dict(full_head[pin_at])] if pin_at is not None else []
-    head = summarizable(full_head, tail)
+    pinned, head = protected_head(full_head, tail, requests)
     if not head:
         return messages, Compaction(step=step, before_tokens=before,
                                     after_tokens=before,
@@ -517,7 +621,14 @@ def shrink(messages: list[dict], keep_last: int = 6, step: int = 0,
                                     summarized=0, kept=len(tail), ok=False,
                                     fallback=True, failure="empty_head",
                                     error="nothing old enough to shrink")
-    new = system + [fallback_message(local_digest(full_head))] + pinned + tail
+    summary = fallback_message(local_digest(head))
+    versions = source_versions(full_head)
+    if versions:
+        summary['_source_versions'] = versions
+    changes = retained_metadata(full_head, '_artifact_changes')
+    if changes:
+        summary['_artifact_changes'] = changes
+    new = system + [summary] + pinned + tail
     return new, Compaction(
         step=step,
         before_tokens=before,

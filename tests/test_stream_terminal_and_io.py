@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import json
 import os
-import stat
 
 import pytest
 
@@ -27,6 +26,7 @@ from onecli.providers.anthropic_wire import AnthropicWire
 from onecli.providers.base import ProviderError, is_transient
 from onecli.providers.openai_wire import OpenAIWire
 from onecli.tools import shell
+from privacy import assert_private
 
 
 class _Resp:
@@ -119,6 +119,7 @@ def test_anthropic_stop_reason_counts_as_terminal(monkeypatch):
 
 # -- 4. bash tool stdin ----------------------------------------------------------
 
+@pytest.mark.posix_bash
 def test_bash_tool_never_reads_the_cli_stdin(tmp_path):
     read_end, write_end = os.pipe()
     os.write(write_end, b"KEYSTROKES\n")
@@ -147,10 +148,26 @@ def test_job_logs_and_records_are_private(tmp_path):
         store.poll()
     finally:
         os.umask(old)
-    mode = lambda p: stat.S_IMODE(os.stat(p).st_mode)  # noqa: E731
-    assert mode(store.root) == 0o700
-    assert mode(job.log) == 0o600
-    assert mode(store.root / f"{job.id}.json") == 0o600
+    # Mode bits on POSIX, an owner-only DACL on Windows, where st_mode is
+    # always 0o777 / 0o666 whatever the ACL says.
+    assert_private(store.root)
+    assert_private(job.log)
+    assert_private(store.root / f"{job.id}.json")
+
+
+def test_the_job_log_is_restricted_itself_not_only_by_its_folder(tmp_path, monkeypatch):
+    """On Windows os.open ignores 0o600: the log only inherited the folder's ACL
+    and secureio.is_private rejected it. It must go through _make_private."""
+    from onecli import secureio
+    made = []
+    real = secureio._make_private
+    monkeypatch.setattr(secureio, "_make_private",
+                        lambda fd, path, mode: (made.append(os.path.basename(str(path))),
+                                                real(fd, path, mode)))
+    store = JobStore("sid", root=tmp_path / "jobs")
+    job = store.start("true", str(tmp_path))
+    job.proc.wait()
+    assert job.log.name in made
 
 
 # -- 6. MCP tool with a `workspace` parameter ------------------------------------

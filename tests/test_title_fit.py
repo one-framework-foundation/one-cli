@@ -1,4 +1,5 @@
 """The header line drops whole segments instead of cutting a path mid-word."""
+import pytest
 from onecli.terminal import cells, fit_title
 
 TITLE = 'one  |  local-model-7b  |  /tmp/ptroot/workspace'
@@ -26,6 +27,7 @@ def test_never_exceeds_width():
         assert cells(fit_title(TITLE, width)) <= max(1, width)
 
 
+@pytest.mark.curses_ui
 def test_draw_does_not_cut_the_path_mid_word():
     from test_terminal_overlay import Screen
     from onecli import terminal

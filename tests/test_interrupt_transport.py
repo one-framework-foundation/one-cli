@@ -17,6 +17,9 @@ import pytest
 WAIT = 30
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason=(
+    "POSIX-only harness: it interrupts itself with os.kill(SIGINT), which Windows "
+    "turns into TerminateProcess and crashes the xdist worker"))
 @pytest.mark.parametrize('phase', ['headers', 'body', 'stream'])
 def test_http_interrupt_closes_socket_and_allows_next_request(phase):
     from onecli.providers.openai_wire import OpenAIWire
@@ -80,15 +83,31 @@ def test_http_interrupt_closes_socket_and_allows_next_request(phase):
         server.server_close()
 
 
+def _gone(pid):
+    """True once pid has exited: absent, or a zombie waiting for its reaper."""
+    state = subprocess.run(['ps', '-o', 'stat=', '-p', str(pid)], capture_output=True, text=True).stdout.strip()
+    return not state or state.startswith('Z')
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason=(
+    "POSIX-only harness: it interrupts itself with os.kill(SIGINT), which Windows "
+    "turns into TerminateProcess rather than KeyboardInterrupt, and reads state with ps"))
 def test_shell_interrupt_kills_grandchild_after_shell_exits(tmp_path):
     from onecli.tools.shell import bash
     pidfile = tmp_path / 'child.pid'
-    child = 'import os,time,pathlib;pathlib.Path(%r).write_text(str(os.getpid()));time.sleep(30)' % str(pidfile)
-    command = shlex.join([sys.executable, '-c', child]) + ' & exit 0'
+    # The grandchild records its own pid and the shell's pid ($$, since the shell
+    # may exit before python starts and getppid would then name the reaper),
+    # written whole by a rename so the reader never sees half a file. It sleeps
+    # well past WAIT, so a survivor cannot pass by exiting on its own.
+    child = ('import os,sys,time,pathlib;p=pathlib.Path(%r);t=p.with_suffix(".tmp");'
+             't.write_text("%%d %%s" %% (os.getpid(), sys.argv[1]));t.replace(p);time.sleep(%d)') % (str(pidfile), 10 * WAIT)
+    command = shlex.join([sys.executable, '-c', child]) + ' "$$" & exit 0'
     def interrupt():
+        # Interrupt only once the shell has really exited, so the case under test
+        # (a grandchild outliving its shell) holds on every run, however loaded.
         deadline = time.monotonic() + WAIT
         while time.monotonic() < deadline:
-            if pidfile.exists():
+            if pidfile.exists() and _gone(int(pidfile.read_text().split()[1])):
                 os.kill(os.getpid(), signal.SIGINT)
                 return
             time.sleep(.01)
@@ -98,19 +117,16 @@ def test_shell_interrupt_kills_grandchild_after_shell_exits(tmp_path):
     try:
         with pytest.raises(KeyboardInterrupt):
             bash(str(tmp_path), command, timeout=2 * WAIT)
-        pid = int(pidfile.read_text())
+        pid = int(pidfile.read_text().split()[0])
         deadline = time.monotonic() + WAIT
-        while True:
-            state = subprocess.run(['ps', '-o', 'stat=', '-p', str(pid)], capture_output=True, text=True).stdout.strip()
-            if not state or state.startswith('Z'):
-                break
+        while not _gone(pid):
             if time.monotonic() > deadline:
                 pytest.fail('shell grandchild survived interruption')
             time.sleep(.01)
     finally:
         sender.join(WAIT)
         if pid is None and pidfile.exists():
-            pid = int(pidfile.read_text())
+            pid = int(pidfile.read_text().split()[0])
         if pid:
             try:
                 os.kill(pid, signal.SIGKILL)
@@ -118,6 +134,7 @@ def test_shell_interrupt_kills_grandchild_after_shell_exits(tmp_path):
                 pass
 
 
+@pytest.mark.curses_ui
 @pytest.mark.parametrize('key', ['\x1b', '\x03'])
 def test_cancel_permission_preserves_draft_and_queue(key):
     from onecli.terminal import Surface

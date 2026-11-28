@@ -1,15 +1,18 @@
 {
   "repository": "vendored source",
   "path": "dropins.py",
-  "sha256": "d2f0d1db3c8150ca4370ca2f185c24afffcf0b1817fee39661c2709e645bf016",
+  "sha256": "7c9278e97203b106bcfdfb52363f3c8828dc8641df28998332ce6ea2d5a1eb92",
   "local_changes": [
     "Unused and duplicate imports removed; comprehension names are descriptive.",
     "An unknown cached presence verdict is typed explicitly.",
     "Unbilled endpoints are classified by exact localhost and parsed private IP literals.",
     "Docstrings describe the portable drop-in contract only.",
-    "A non-UTF-8 env file is treated as unreadable.",
+    "A non-UTF-8 env file is treated as unreadable, on every platform (read as UTF-8, never the locale code page).",
     "No built-in subscription policy: a caller registers one with set_policy(), and a refused drop-in is logged by name.",
     "The bearer is chosen by wire in key_for(), shared with one-cli's own reader.",
-    "A non-HTTP answer (http.client.HTTPException) is an unreachable endpoint, and malformed relay model metadata is absent."
+    "A non-HTTP answer (http.client.HTTPException) is an unreachable endpoint, and malformed relay model metadata is absent.",
+    "A 2xx with a non-JSON body (an empty /health) is an answer, not a connection failure.",
+    "A /health timeout is a slow answer, not a dead host: the /models leg still decides presence.",
+    "Explicit role selection can retain a valid unavailable relay for declared fallback; the CLI and reader share the disabled-provider guard."
   ]
 }

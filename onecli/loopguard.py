@@ -52,8 +52,11 @@ import json
 import re
 import shlex
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from onecli import offload_policy
+
+_source_bytes = Path(__file__).read_bytes()
 
 # Identical calls tolerated before the model is told. Two is a re-read; three is
 # a pattern.
@@ -63,12 +66,24 @@ DEADLINE = offload_policy.TOOL_DEADLINE
 # Consecutive tool rounds without a progress tool before the checkpoint. 0
 # disables it.
 DISCOVERY_LIMIT = 6
+# Includes reasoning and tool-call JSON. Resolve on each request so policy
+# reloads reach existing consumers; retries cannot silently remove the bound.
+TOOL_OUTPUT_TOKENS = 4096
+
+
+def generation_ceiling(ceiling: int | None, schemas, guard) -> int | None:
+    """Bound repeated discovery, preserving room for initial reasoning."""
+    if schemas and (guard.discovery_rounds >= 2 or guard.commitment):
+        return min(ceiling, TOOL_OUTPUT_TOKENS) if ceiling else TOOL_OUTPUT_TOKENS
+    return ceiling
+
+
 # Tools whose call is itself a decision or an artifact. Everything else counts
 # as discovery for the checkpoint.
 PROGRESS_TOOLS = frozenset({"write", "edit", "ask_user", "task", "job_start"})
-# Tools that neither count nor reset: reading a named file and polling a job
-# are directed steps, not a search for what the request means.
-NEUTRAL_TOOLS = frozenset({"read", "todo_write", "job_list", "job_output"})
+# Bookkeeping and job polling neither count nor reset. A first directed read
+# is neutral; further reads, even of new files, spend the discovery window.
+NEUTRAL_TOOLS = frozenset({"todo_write", "job_list", "job_output"})
 # A resolving lookup at or above this confidence resolves what the user means.
 RESOLVED_CONFIDENCE = 0.6
 # Discovery rounds allowed once the target is resolved, and after a commit.
@@ -78,7 +93,7 @@ POST_COMMIT_LIMIT = 3
 POST_OUTPUT_LIMIT = 2
 # Tools that act on a decision. A surface without any of them (plan mode) can
 # only read further, so a resolved checkpoint there takes the answer.
-ACTING_TOOLS = frozenset({"write", "edit", "bash", "job_start", "task"})
+ACTING_TOOLS = frozenset({"write", "edit", "bash", "powershell", "job_start", "task"})
 # A result line that refuses the call rather than reporting on the work.
 _REFUSAL = re.compile(r"^(?:error|blocked): ")
 _CONFIDENCE = re.compile(r"^Confidence ([01](?:\.\d+)?) ", re.M)
@@ -87,7 +102,7 @@ _HEADING = re.compile(r"^## (.+)$", re.M)
 # reading. Anything not on this list (a build, a test) is acting.
 _READ_COMMANDS = frozenset({"ls", "cat", "head", "tail", "sed", "grep", "rg", "find",
                             "wc", "stat", "file", "tree", "pwd", "less",
-                            "du", "which", "type", "jq", "realpath", "readlink"})
+                            "du", "which", "type", "jq", "realpath", "readlink", "echo"})
 # Calls that re-learn a tool whose syntax the instructions already give: a
 # shell line matching RELEARN_COMMANDS, a read of a path matching
 # RELEARN_SOURCES. An integration adds its own tools' patterns.
@@ -109,6 +124,8 @@ _NOT_NAMES = frozenset({"I", "A", "An", "The", "Please", "Draw", "Make", "Put", 
 # A request to depict something: only then are its names subjects to look up.
 _MEDIA_INTENT = re.compile(r"\b(?:draw|paint|picture|pic|image|pixel|render|illustrat\w*|"
                            r"art|poster|card|video|clip|song|music|portrait|scene)s?\b", re.I)
+_ENVELOPE = re.compile(r"^\[[^\]\n]*\|\s*uid:\d+[^\]\n]*\]:", re.M)
+_CONTEXT_START = re.compile(r"\n\s*\n(?=\[|Current time:)")
 _NAME = re.compile(r"\b[A-Z][\w']*(?:\s+(?:of|the|and|de|van|in|on)?\s*[A-Z][\w']*)*")
 # The checkpoint reply that resumes tool work. Anything else ends the turn.
 COMMIT_PREFIX = "COMMIT:"
@@ -137,8 +154,12 @@ RESOLVED_CHECKPOINT = (
 FINAL_CHECKPOINT = (
     "[loop-guard checkpoint] {reason}, and {rounds} tool rounds have passed "
     "without writing anything or asking anything. Tools stay withheld. End the "
-    "turn now with your answer: the result, the plan, or ONE confirmation "
-    "question naming the target and route. Do not search further.")
+    "turn now. For an information question, answer it directly. For a build "
+    "request, report only changes actually made and their verification separately, "
+    "or a proven concrete blocker. A plan alone is not completion. Mark remaining "
+    "requirements and unverified results explicitly. Respect all authorization "
+    "and budget limits; this checkpoint grants no additional permission. "
+    "Do not search further.")
 
 
 def fingerprint(name: str, arguments: dict) -> str:
@@ -206,7 +227,7 @@ class LoopGuard:
         """Record the call and return the advisories it earned, if any."""
         notes: list[str] = []
         # Structured diagnostics only: free-form error text is not a receipt.
-        if name == "bash" and output.startswith("exit ") and not output.startswith("exit 0\n"):
+        if name in ("bash", "powershell") and output.startswith("exit ") and not output.startswith("exit 0\n"):
             seen = set()
             for line in output.splitlines():
                 if not line.startswith("LOOK_DIAGNOSTIC "):
@@ -385,6 +406,12 @@ def reads_only(name: str, arguments: dict) -> bool:
     if name != "bash":
         return name not in ACTING_TOOLS
     text = str(arguments.get("command") or "")
+    # Backtick substitutions can execute writes hidden inside a label.
+    if "`" in text:
+        return False
+    # Suppressing stderr creates no artifact. This is progress accounting,
+    # never shell authorization; all other redirections remain acting.
+    text = re.sub(r"(?<!\S)2\s*>\s*/dev/null(?=\s|$|[;&|])", "", text)
     segments = _segments(text)
     if not segments or ">" in text or "<<" in text:
         return False
@@ -409,7 +436,7 @@ def produced(name: str, arguments: dict, output: str, known: str = "") -> str:
     """
     if not isinstance(output, str) or output.startswith(("error:", "blocked:")):
         return ""
-    if name == "bash":
+    if name in ("bash", "powershell"):
         if reads_only(name, arguments):
             return ""
         command = str(arguments.get("command") or "")
@@ -423,7 +450,7 @@ def produced(name: str, arguments: dict, output: str, known: str = "") -> str:
         return ""
     if "--check" in command:
         return ""
-    if name == "bash" and checks(name, arguments, known):
+    if name in ("bash", "powershell") and checks(name, arguments, known):
         return ""
     files = [f for f in _MEDIA_PATH.findall(output)
              if not f.startswith("/tmp/") and f not in known.split(", ")]
@@ -465,9 +492,26 @@ def named_subjects(request: str) -> list[str]:
     return names[:6]
 
 
+def human_request(prompt: str) -> str:
+    """The person's own words in a prompt, without the context around them.
+
+    A chat-relay prompt wraps each message, headed `[Name | uid:N | msg:N]: text`,
+    in session notes, memory and task records; a message ends where the next
+    `[...]` block or the clock line starts. A prompt with no header is all
+    request.
+    """
+    prompt = prompt or ""
+    headers = list(_ENVELOPE.finditer(prompt))
+    if not headers:
+        return prompt
+    return "\n".join(_CONTEXT_START.split(prompt[h.end():], 1)[0].strip()
+                     for h in headers)
+
+
 def lookup_note(request: str, tools: set[str]) -> str:
     """One line asking for a lookup of the request's named subjects, or ""."""
-    if not _MEDIA_INTENT.search(request or ""):
+    request = human_request(request)
+    if not _MEDIA_INTENT.search(request):
         return ""
     names = named_subjects(request)
     resolvers = sorted(n for n in tools if _resolves(n))
@@ -483,30 +527,51 @@ def lookup_note(request: str, tools: set[str]) -> str:
 def discovery_round(guard: LoopGuard, results: list[tuple[str, dict, str]]) -> bool:
     """Count one executed tool round of (name, arguments, output); True when
     the checkpoint is due."""
-    names = [name for name, _, _ in results]
-    if any(name in PROGRESS_TOOLS for name in names):
+    # Failures spend the action window; their tool names are not progress.
+    results_ok = [(n, a, o) for n, a, o in results if not o.lower().startswith(('error:', 'blocked:'))
+                  and not (o.lower().startswith('exit ') and o.lower().split('\n', 1)[0] != 'exit 0')]
+    names = [name for name, _, _ in results_ok]
+    # Retained guards created before policy reload acquire this state lazily.
+    read_digests = guard.__dict__.setdefault("read_digests", {})
+    changed = False
+    fresh_reads = set()
+    for name, arguments, output in results_ok:
+        if name == "read":
+            key = fingerprint(name, arguments)
+            digest = hashlib.sha256(output.encode()).hexdigest()
+            previous = read_digests.get(key)
+            read_digests[key] = digest
+            if previous is None:
+                fresh_reads.add(key)
+            changed |= previous is not None and previous != digest
+    if any(name in PROGRESS_TOOLS for name in names) or changed:
         # Acting: the run is past choosing, so a long build keeps the full count.
         guard.discovery_rounds = 0
         guard.resolved = guard.commitment = guard.outputs = ""
         return False
-    made = ", ".join(f for f in (produced(n, a, o, guard.outputs) for n, a, o in results) if f)
+    made = ", ".join(f for f in (produced(n, a, o, guard.outputs) for n, a, o in results_ok) if f)
     if made:
         # A call that delivers files is the work itself; checking starts after it.
         guard.outputs = made if not guard.outputs else guard.outputs + ", " + made
         guard.discovery_rounds = 0
         return False
-    found = next((r for r in (resolution(n, o) for n, _, o in results) if r), "")
+    found = next((r for r in (resolution(n, o) for n, _, o in results_ok) if r), "")
     if found and not guard.resolved:
         # The resolving round is the answer to the search, not more of it.
         guard.resolved = found
         guard.discovery_rounds = 0
         return False
     learning = [relearns(n, a) for n, a, _ in results]
-    if names and not any(learning) and all(name in NEUTRAL_TOOLS for name in names):
+    if names and not guard.commitment and not any(learning) and all(
+            name in NEUTRAL_TOOLS or
+            (name == "read" and len(read_digests) == 1
+             and not (guard.outputs or guard.resolved)
+             and fingerprint(name, arguments) in fresh_reads)
+            for name, arguments, _ in results):
         return False
-    acting = any(name in ACTING_TOOLS and not looks
-                 for (name, _, _), looks in zip(results, learning))
-    if guard.outputs and not any(checks(n, a, guard.outputs) for n, a, _ in results):
+    acting = any(name in ACTING_TOOLS and not reads_only(name, arguments)
+                 for name, arguments, _ in results_ok)
+    if names and guard.outputs and not any(checks(n, a, guard.outputs) for n, a, _ in results_ok):
         # Building on with the files (a site build, tests) is work, not checking.
         guard.discovery_rounds = 0
         return False

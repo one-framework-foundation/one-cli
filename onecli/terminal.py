@@ -2,17 +2,19 @@
 
 Only the renderer thread reads the terminal. Submitted turns and explicit human
 answers have separate queues, so typing ahead cannot accidentally answer a gate.
-No terminal dependency beyond Python's standard curses module is required.
+Uses stdlib curses on Unix and windows-curses on native Windows.
 """
 from __future__ import annotations
 
 import builtins
+import _thread
 from collections import deque
 from contextlib import contextmanager
 import io
 import os
 import queue
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -21,6 +23,96 @@ import time
 import unicodedata
 
 ACTIVE = None
+
+
+def copy_local_clipboard(data: bytes) -> bool:
+    """Write to a desktop clipboard available to this process."""
+    commands = []
+    if os.environ.get('WAYLAND_DISPLAY'):
+        commands.append(['wl-copy'])
+    if os.environ.get('DISPLAY'):
+        commands.append(['xclip', '-selection', 'clipboard'])
+    if sys.platform == 'darwin':
+        commands.append(['pbcopy'])
+    for command in commands:
+        if not shutil.which(command[0]):
+            continue
+        try:
+            # xclip keeps a child alive to own the selection. Open pipes would
+            # keep subprocess.run waiting for that child to exit.
+            result = subprocess.run(command, input=data, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if result.returncode == 0:
+            return True
+    return False
+
+
+def _tmux_has_local_client() -> bool:
+    # The pane process keeps its launch environment. tmux updates the session
+    # environment when a client attaches, including removal of SSH_CONNECTION.
+    pane = os.environ.get('TMUX_PANE')
+    if not pane:
+        return False
+    try:
+        result = subprocess.run(
+            ['tmux', 'show-environment', '-t', pane, 'SSH_CONNECTION', ';',
+             'display-message', '-p', '-t', pane, '#{session_attached}'],
+            capture_output=True, timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0 and result.stdout.splitlines() == [b'-SSH_CONNECTION', b'1']
+
+
+def interrupt_turn():
+    # Windows os.kill(SIGINT) terminates the process rather than raising in
+    # the agent's main-thread cancellation handler.
+    if sys.platform == 'win32':
+        _thread.interrupt_main()
+    else:
+        os.kill(os.getpid(), signal.SIGINT)
+
+
+def console_size():
+    # Windows maps fd 0 to the console input handle, which has no screen
+    # buffer, so os.get_terminal_size(0) fails with WinError 6 on every native
+    # console. The output handle carries the size there.
+    if sys.platform == 'win32':
+        return os.get_terminal_size(sys.__stdout__.fileno())
+    return os.get_terminal_size(sys.stdin.fileno())
+
+
+# Enter as a key code: KEY_ENTER (ncurses and PDCurses) and PDCurses PADENTER.
+ENTER_CODES = (343, 459)
+
+
+def console_paste(keys, continuing=False):
+    """The pasted text when one input batch is a paste, else None.
+
+    A Windows console delivers a paste as plain keystrokes with no bracketed
+    paste markers, so every pasted newline used to submit the draft line by
+    line. As a heuristic, several keys arriving together with an Enter
+    among them are treated as paste; slow delivery can still split a paste. `continuing` says the previous batch was a
+    paste that filled the read limit, so this one is its remainder.
+    """
+    def enter(k):
+        return k in ('\n', '\r') or k in ENTER_CODES
+
+    if any(not (isinstance(k, str) or enter(k)) or k in ('\x03', '\x04', '\x1b') for k in keys):
+        return None
+    if not continuing and (len(keys) < 2 or not any(enter(k) for k in keys)):
+        return None
+    # insert_pasted() folds CRLF and CR to one newline.
+    return ''.join(k if isinstance(k, str) else '\n' for k in keys)
+
+
+def interactive_console():
+    term = os.environ.get('TERM', '')
+    return (sys.stdin.isatty() and sys.stdout.isatty()
+            and term != 'dumb' and (bool(term) or sys.platform == 'win32')
+            and os.environ.get('ONE_PLAIN') != '1')
 # Each key says what it does: a bare "^O tools" or "^G live" names a feature
 # without saying that the key toggles or jumps to it. Hints are ordered by
 # importance, most load-bearing first: footer_text() drops whole entries from
@@ -319,6 +411,7 @@ class Surface:
         self.tool_commands = {}
         self.details = False
         self.pasting = False
+        self.burst_full = False
         self.paste = ''
         self.paste_at = 0.0
         self.paste_edge = ''
@@ -467,7 +560,7 @@ class Surface:
                         and self.pending_messages()
                         and all(not value.startswith(("/", "!")) for value in self.pending_messages())):
                     self.force_pending = True
-                    os.kill(os.getpid(), signal.SIGINT)
+                    interrupt_turn()
                 return
             self.draft, self.cursor = '', 0
             if not self.answering and text.strip().split()[:1] == ['/theme']:
@@ -674,23 +767,30 @@ class Surface:
             self.activity('typing', {'x': 1.8 * (self.cursor % max(1, width)) / max(1, width) - .9})
 
     def clipboard(self, text):
-        """Copy through the terminal itself, which reaches the local clipboard
-        where wl-copy or xclip would not (remote logins, tmux). Inside tmux an
-        application's own OSC 52 is dropped unless `set-clipboard on`, so tmux
-        is asked instead: load-buffer -w fills its paste buffer and forwards
-        to the clipboard under the default `set-clipboard external` too.
-        Elsewhere OSC 52 is written. False when nothing could take the text
-        or it is too big for the sequences terminals accept."""
+        """Copy to the local desktop or relay through OSC 52 over SSH.
+
+        tmux keeps its paste buffer in either case. Ask tmux to send OSC 52
+        when needed so it works with `set-clipboard external` too.
+        """
         import base64
-        payload = base64.b64encode(text.encode()).decode()
+        if not text:
+            return False
+        data = text.encode()
+        remote = os.environ.get('SSH_CONNECTION') or os.environ.get('SSH_TTY')
+        in_tmux = bool(os.environ.get('TMUX'))
+        copied = not remote and (not in_tmux or _tmux_has_local_client()) and copy_local_clipboard(data)
+        payload = '' if copied else base64.b64encode(data).decode()
         if len(payload) > OSC52_MAX:
             return False
-        if os.environ.get('TMUX'):
+        if in_tmux:
+            command = ['tmux', 'load-buffer', '-'] if copied else ['tmux', 'load-buffer', '-w', '-']
             try:
-                return subprocess.run(['tmux', 'load-buffer', '-w', '-'], input=text.encode(),
-                                      capture_output=True, timeout=2).returncode == 0
+                buffered = subprocess.run(command, input=data, capture_output=True, timeout=2).returncode == 0
+                return copied or buffered
             except (OSError, subprocess.SubprocessError):
                 pass
+        if copied:
+            return True
         if self.raw_out is None:
             return False
         self.raw_out.write(f'\x1b]52;c;{payload}\x07')
@@ -699,8 +799,8 @@ class Surface:
 
     def mouse_report(self, sequence):
         """An SGR mouse report. The wheel scrolls the transcript; a left-button
-        drag over the transcript selects rows and copies them on release
-        (OSC 52). Anything else is ignored."""
+        drag over the transcript selects rows and copies them on release.
+        Anything else is ignored."""
         try:
             button, col, row = (int(v) for v in sequence[3:-1].split(';'))
         except ValueError:
@@ -828,7 +928,7 @@ class Surface:
                     # `busy` also covers the gaps before and after a turn,
                     # where a SIGINT would escape to main() and kill the CLI.
                     self.stopped_turn = True
-                    os.kill(os.getpid(), signal.SIGINT)
+                    interrupt_turn()
                 elif key == '\x03' and not self.busy:
                     self.ctrl_c_handle()
             elif key == '\x0f':
@@ -1326,7 +1426,7 @@ class Surface:
         self.touch()
         try:
             while not self.stopped.is_set():
-                size = os.get_terminal_size(sys.stdin.fileno())
+                size = console_size()
                 if self.screen.getmaxyx() != (size.lines, size.columns):
                     curses.resizeterm(size.lines, size.columns)
                     self.screen.clearok(True)
@@ -1356,7 +1456,11 @@ class Surface:
                 changed = False
                 # A steady stream of input must still leave time for redraws
                 # and shutdown; drain a bounded batch per frame.
-                for _ in range(256):
+                # A Windows console never sends bracketed-paste markers, so the
+                # batch is held back and judged whole by console_paste().
+                burst = [] if sys.platform == 'win32' and not self.pasting else None
+                reads = 0
+                for reads in range(1, 257):
                     if self.stopped.is_set():
                         break
                     try:
@@ -1366,10 +1470,26 @@ class Surface:
                         break
                     if key == curses.KEY_RESIZE:
                         self.screen.clearok(True)
+                    elif burst is not None:
+                        burst.append(key)
                     else:
                         self.feed(key)
                         changed = True
                     self.screen.timeout(0)
+                if burst:
+                    text = console_paste(burst, self.burst_full)
+                    if text is None:
+                        for key in burst:
+                            self.feed(key)
+                    else:
+                        self.touch()
+                        self.insert_pasted(text)
+                    # Nobody types 256 keys in one frame: a full batch means a
+                    # paste is still arriving, and the next batch belongs to it.
+                    self.burst_full = reads == 256
+                    changed = True
+                elif burst is not None:
+                    self.burst_full = False
                 changed = self.settle_arrows() or changed
                 # A paste in flight changes nothing the person can see yet;
                 # drawing and saving the draft per batch made a 100KB paste
@@ -1398,16 +1518,23 @@ def tmux_mouse():
 @contextmanager
 def session(title='one', theme=None):
     global ACTIVE
-    if (not sys.stdin.isatty() or not sys.stdout.isatty()
-            or os.environ.get('TERM', '') in ('', 'dumb')
-            or os.environ.get('ONE_PLAIN') == '1'):
+    if not interactive_console():
         yield None
         return
     try:
         import curses
     except ImportError:
+        if sys.platform == 'win32':
+            print('one: full-screen UI unavailable: install windows-curses; using plain input.',
+                  file=sys.stderr)
         yield None
         return
+    if sys.platform == 'win32':
+        from onecli.console import enable_vt
+        if not enable_vt(sys.stdout):
+            print('one: console cannot enable VT output; using plain input.', file=sys.stderr)
+            yield None
+            return
     # libedit initializes termios when readline is first imported on macOS.
     # Load it before curses owns the terminal, otherwise inputline.install()
     # can re-enable canonical input, echo and signals under the live editor.
@@ -1418,7 +1545,8 @@ def session(title='one', theme=None):
     original_out, original_err, original_input = sys.stdout, sys.stderr, builtins.input
     # curses holds a bare Esc for ESCDELAY (1000 ms by default) waiting for a
     # sequence; Surface.flush_escape already resolves a lone Esc after 80 ms.
-    curses.set_escdelay(25)
+    if hasattr(curses, 'set_escdelay'):
+        curses.set_escdelay(25)
     screen = curses.initscr()
     surface = Surface(title, screen, theme)
     thread = None

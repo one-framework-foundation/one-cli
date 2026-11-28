@@ -38,6 +38,7 @@ def test_unknown_hook_warns_without_blocking(tmp_path):
     assert not built.pre_tool_use('read', {}).blocked
 
 
+@pytest.mark.posix_bash
 def test_bash_without_proc_preserves_output_and_side_effect(tmp_path, monkeypatch):
     original = shell.os.listdir
 

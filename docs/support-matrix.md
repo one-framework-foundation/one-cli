@@ -15,10 +15,12 @@ ubuntu-latest and macos-latest for Python 3.10 and 3.13, every leg
 unconditionally.
 
 `pyproject.toml` declares `requires-python = ">=3.10"`, with wheel coverage at 3.10 and 3.13, and test coverage at 3.11.
-Python 3.12 is used by leak-scan but has no separate wheel or test job. Windows is not supported directly; use WSL, which runs the Linux path.
+Native Windows is a preview outside the public-release matrix. Desktop
+terminal acceptance remains pending.
 
-The base CLI declares no third-party runtime dependencies. The optional
-`relay` extra installs FastAPI, Uvicorn and HTTPX; install it with
+The base CLI uses the standard library on Linux/macOS and declares the conditional
+`windows-curses` dependency on native Windows. The optional
+`relay` extra installs FastAPI, Uvicorn, HTTPX and jsonschema; install it with
 `pip install "one-core-cli[relay]"`. The test and development extras are
 separate from the base install. Their dependency ranges are declared in
 `pyproject.toml`.

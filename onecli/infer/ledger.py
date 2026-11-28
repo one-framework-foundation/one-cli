@@ -8,12 +8,13 @@ Path: `~/.local/state/one-cli/infer_calls.jsonl`, override `ONE_INFER_LEDGER`.
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import time
 from pathlib import Path
 from typing import Any
+
+from onecli import filelock
 
 SCHEMA_VERSION = 1
 LEDGER_ENV = "ONE_INFER_LEDGER"
@@ -53,12 +54,12 @@ def append(row: dict, path: Path | None = None) -> bool:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, "a", encoding="utf-8") as fh:
-            fcntl.flock(fh, fcntl.LOCK_EX)
+            filelock.lock(fh)
             try:
                 fh.write(line)
                 fh.flush()
             finally:
-                fcntl.flock(fh, fcntl.LOCK_UN)
+                filelock.unlock(fh)
     except OSError:
         return False
     return True

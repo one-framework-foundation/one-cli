@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import itertools
 import json
+import math
 import os
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Callable
@@ -25,6 +27,7 @@ from typing import TYPE_CHECKING, Callable
 from onecli import config
 from onecli import context as ctx
 from onecli import response_gate as response_policy
+from onecli import restart_wait
 from onecli import fallback
 from onecli import lanehealth
 from onecli import loopguard as loops
@@ -37,7 +40,7 @@ from onecli import tools as toolkit
 from onecli.guard import GuardChain, Verdict
 from onecli.hooks import HookSet
 from onecli.providers import ProviderError, Turn
-from onecli.providers.base import ToolCall
+from onecli.providers.base import PrefillTimeout, ToolCall, failure_metadata
 
 if TYPE_CHECKING:
     from onecli.masks.policy import PolicyRun
@@ -80,6 +83,25 @@ SUMMARY_INPUT_SAFETY = 0.5           # CHARS_PER_TOKEN is a floor, not a measure
 SUMMARY_MIN_INPUT_CHARS = 2000
 
 
+# Kept free at the end of a local server's window: at least this many
+# tokens, and an eighth of the prompt, because the prompt is an estimate whose
+# error grows with its size. The floor is the least a reply is ever allowed:
+# below it the request is over the window anyway and the server's own refusal
+# says so better than a one-token answer would.
+EDGE_MARGIN_TOKENS = 256
+EDGE_MARGIN_SHARE = 8
+REPLY_FLOOR_TOKENS = 256
+PREFILL_PROGRESS_SECONDS = 10.0
+# A failed window probe is asked again after this long, so a server that was
+# restarting when it was first asked is capped once it is back.
+WINDOW_REPROBE_SECONDS = 30.0
+
+
+def _edge_room(window: int, prompt: int) -> int:
+    """Output tokens that leave the edge margin free behind `prompt`."""
+    return window - prompt - max(EDGE_MARGIN_TOKENS, prompt // EDGE_MARGIN_SHARE)
+
+
 def _tighter(limit: int | None, cap: int | None) -> int | None:
     """The stricter of two limits, where None means no limit."""
     if cap is None:
@@ -111,6 +133,10 @@ class Step:
 # ends as `unverified`. A tool call resets the count: the model is working on
 # it, not repeating a claim. Same shape as Cline's empty-turn nudge cap.
 DONE_CHECK_RETRIES = 3
+# Refusals of one identical tool call, back to back, before the run stops. A
+# model that keeps asking for a call the guards refuse never stops on its own
+# (295 rounds in Windows full run 5).
+MAX_REPEATED_DENIALS = 3
 DONE_CHECK_TIMEOUT = 300
 DONE_CHECK_OUTPUT = 2000
 DONE_CHECK_NUDGE = (
@@ -123,7 +149,7 @@ class Result:
     text: str
     steps: list[Step]
     messages: list[dict]
-    # answered | truncated | unverified | budget | budget_usd | empty | error.
+    # answered | truncated | unverified | budget | budget_usd | denied | empty | error.
     # `unverified` is a run whose declared done-check still failed when the
     # model stopped for the last allowed time: the reply is not a completion.
     # `truncated` is a run that did real work and then could not produce a
@@ -151,6 +177,7 @@ class Result:
     todos: list[dict] = field(default_factory=list)
     mask_policy: dict = field(default_factory=dict)
     mask: dict = field(default_factory=dict)
+    failure: dict = field(default_factory=dict)
 
     @property
     def steps_text(self) -> list[dict]:
@@ -216,12 +243,23 @@ class Agent:
                  todos=None,
                  tasks=None,
                  response_gate="off", progress_policy=None, meditate=False,
+                 soft_turn_seconds=None,
                  request_admission=None, request_budget_isolated=False,
-                 sandbox_tools=None, progressive_context=False,
+                 sandbox_tools=None, governed_tools=None, progressive_context=False,
                  mask_policy=None, mask_verifier=None, loop_policy=None,
                  mask_name="", mask_preamble="", context_contract=None, turn_feedback=None,
-                 done_check: str = "", trust_project: bool = False):
+                 done_check: str = "", trust_project: bool = False,
+                 host_context: bool = False, session_id: str | None = None):
+        from onecli import execution_evidence
+        self.execution_evidence = execution_evidence.initialize() if session_id else None
+        if self.execution_evidence:
+            self.execution_evidence.session_id = session_id
+        self.session_id = session_id
+        self._save_execution_checkpoint: Callable[..., None] | None = None
         from onecli.masks.policy import MaskPolicy
+        # The host declared itself the only context source (--no-project-context):
+        # it owns the voice, so the progress and acknowledgment notes stay out.
+        self.host_context = bool(host_context)
         # A shell command that must exit 0 before a final reply counts as done.
         # The model's own "done" is a claim; this is the evidence (a run can
         # say "done" with the deliverable never copied).
@@ -263,7 +301,14 @@ class Agent:
             from onecli.sandbox.tools import SandboxTools
             if type(sandbox_tools) is not SandboxTools or not self.request_budget_isolated:
                 raise ValueError('sandbox tools require host adapter and isolated request budget')
-        self.sandbox_tools = sandbox_tools
+        if governed_tools is not None:
+            from onecli.governed_tools import GovernedTools
+            if (type(governed_tools) is not GovernedTools
+                    or not self.request_budget_isolated or sandbox_tools is not None):
+                raise ValueError('governed tools require isolated mode and a single host adapter')
+            if self.mask_policy:
+                raise ValueError('mask policies do not yet support governed tool adapters')
+        self.isolated_tools = sandbox_tools if sandbox_tools is not None else governed_tools
         if self.request_budget_isolated:
             from onecli.request_admission import RequestAdmission
             if type(request_admission) is not RequestAdmission:
@@ -288,6 +333,13 @@ class Agent:
         from onecli import progress_policy as progress
         self.progress_policy = progress.resolve(progress_policy, base=progress.resolve(
             self.loop_policy.get('progress_policy'), base={**progress.DEFAULT, "enabled": False}))
+        if soft_turn_seconds is not None and (
+                isinstance(soft_turn_seconds, bool)
+                or not isinstance(soft_turn_seconds, (int, float))
+                or not math.isfinite(soft_turn_seconds)
+                or soft_turn_seconds <= 0):
+            raise ValueError("soft_turn_seconds must be finite and positive")
+        self.soft_turn_seconds = soft_turn_seconds
         self.meditate = bool(meditate)
         self._meditating = False
         self.response_gate = response_policy.mode(response_gate)
@@ -295,7 +347,7 @@ class Agent:
         # Real path, once: the no-follow file tools refuse symlinked paths.
         self.workspace = workspace = os.path.realpath(workspace) if workspace else workspace
         self.run_limits = run_limits.load(workspace)
-        if sandbox_tools is not None and self.run_limits:
+        if self.isolated_tools is not None and self.run_limits:
             raise ValueError('sandbox tools cannot override workspace research limits')
         self.request_bytes_sent = 0
         self.wire_requests = 0
@@ -377,6 +429,11 @@ class Agent:
         self.temperature = temperature
         self.guard = guard
         self.autocompact = autocompact
+        # Served window per (endpoint, model): (window or None, probed at).
+        self._served_windows: dict[tuple[str, str], tuple[int | None, float]] = {}
+        # The last request's ceiling was the room left in the server's window,
+        # so a turn cut off there is cut by the window, not by a setting.
+        self.edge_capped = False
         self.tracker = ctx.ContextTracker(window=context_window,
                                           compact_at=compact_at,
                                           keep_last=keep_last,
@@ -425,6 +482,22 @@ class Agent:
     @audit_run
     def run(self, prompt: str, messages: list[dict] | None = None,
             attachments: list[media.Attachment] | None = None) -> Result:
+        if messages:
+            recovered = []
+            for index, message in enumerate(messages):
+                recovered.append(message)
+                if message.get('role') != 'assistant' or not message.get('tool_calls'):
+                    continue
+                following = messages[index + 1:]
+                boundary = next((i for i, m in enumerate(following)
+                                 if m.get('role') != 'tool'), len(following))
+                answered = {m.get('tool_call_id') for m in following[:boundary]}
+                for call in message['tool_calls']:
+                    if call['id'] not in answered:
+                        recovered.append({'role': 'tool', 'tool_call_id': call['id'],
+                                          'name': call['function']['name'],
+                                          'content': 'Interrupted before a result was recorded. Outcome unknown; inspect state before retrying.'})
+            messages = recovered
         self.interrupted_messages = list(messages or [])
         self._active_history = self.interrupted_messages
         try:
@@ -450,6 +523,21 @@ class Agent:
             if self.turn_feedback is not None:
                 self.turn_feedback.close()
 
+    def _add_control(self, history: list[dict], content: str) -> None:
+        """Insert a synthetic control turn ahead of the current request.
+
+        The human's request must stay the newest user turn. Appended after
+        it, a style or lookup note became the "request" a small model
+        answered: a 1.7B model replied to the progress policy text instead
+        of a plain greeting."""
+        message = {"role": "user", "content": content}
+        current = getattr(self, "_current_request", None)
+        for index in range(len(history) - 1, -1, -1):
+            if history[index] is current:
+                history.insert(index, message)
+                return
+        history.append(message)
+
     def _run(self, prompt: str, messages: list[dict] | None = None,
              attachments: list[media.Attachment] | None = None) -> Result:
         self.context_observations = []
@@ -457,16 +545,27 @@ class Agent:
             from onecli.masks.policy import PolicyRun
             self._mask_run = PolicyRun(self.mask_policy, self.mask_verifier)
             self.on_event("mask_policy", self.mask_policy.as_dict())
-        history: list[dict] = list(messages) if messages else [
+        # Hook context and the acknowledgment note belong to the turn they
+        # arrived with; earlier turns keep only what the user typed.
+        from onecli import hooks as hooklib
+        history: list[dict] = [m for m in hooklib.turn_scoped(messages) if not (
+            m.get("role") == "user" and m.get("content") == response_policy.PROMPT)
+        ] if messages else [
             {"role": "system", "content": self.system}
         ]
+        # Preserve caller-supplied user turns before adding synthetic controls.
+        # Role/content retention grants no additional authority to quoted text.
+        self._prior_requests = [dict(m) for m in history if ctx.is_user_request(m)]
         self._active_history = history
         # A plan read back off disk is state the model has never seen in this
         # session, so it is introduced as a user turn before the prompt.
         if self.todos is not None and getattr(self.todos, "restored", False):
             history.append({"role": "user",
-                            "content": self.todos.block("carried over from the "
-                                                        "resumed session")})
+                            "content": self.todos.block(
+                                "carried over from the resumed session, written for an "
+                                "earlier request. The message below comes first: if it "
+                                "asks for something else, rewrite or clear this plan "
+                                "before acting on it")})
             self.todos.restored = False
             self.on_event("todos", self._todo_event("resumed"))
         self._current_request = {
@@ -479,26 +578,51 @@ class Agent:
         lookup = loops.lookup_note(prompt if isinstance(prompt, str) else "",
                                    set(self.tool_names or ()))
         if lookup:
-            history.append({"role": "user", "content": lookup})
+            self._add_control(history, lookup)
 
         from onecli import progress_policy as progress
+        progress.refresh()
+        from onecli import context_contract as evidence
+        progress.refresh(evidence)
+        progress.refresh(loops)
+        if messages:
+            validation = evidence.validate_sources(history, self.workspace, self._authorize_context)
+            if validation['sources']:
+                self.on_event('source_validation', validation)
         cadence = progress.Cadence(self.progress_policy, time.monotonic())
+        # The last refused call as (name, arguments), and how often in a row.
+        denied_call: tuple[str, str] | None = None
+        denied_streak = 0
+        wall_started = time.monotonic()
         # Once per conversation: every REPL turn is a new run() over the same
         # history, and appending it each time stacked one identical copy per
         # "Continue" into the context.
-        if self.progress_policy["enabled"] and not any(
+        previous_prompt = getattr(self, "_progress_prompt", None)
+        wanted = self.progress_policy["enabled"] and not self.host_context
+        stale = {previous_prompt} if previous_prompt not in (None, progress.PROMPT) else set()
+        if not wanted:
+            # A resumed session carries the copy an earlier run saved.
+            stale.add(progress.PROMPT)
+        # Only a string can be a stale prompt: a turn with an attachment has
+        # list content, which is unhashable and must never be tested against
+        # the set.
+        history[:] = [m for m in history if not (
+            m.get("role") == "user" and isinstance(m.get("content"), str)
+            and m.get("content") in stale)]
+        self._progress_prompt = progress.PROMPT
+        if wanted and not any(
                 m.get("content") == progress.PROMPT for m in history):
-            history.append({"role": "user", "content": progress.PROMPT})
+            self._add_control(history, progress.PROMPT)
         assessing = self.response_gate == "enforce"
         assessment_attempts = 0
-        if self.response_gate == "prompt":
-            history.append({"role": "user", "content": response_policy.PROMPT})
+        if self.response_gate == "prompt" and not self.host_context:
+            self._add_control(history, response_policy.PROMPT)
         schemas = [] if self.request_budget_isolated else toolkit.schemas(self.tool_names)
-        if self.sandbox_tools is not None:
-            schemas = self.sandbox_tools.schemas()
+        if self.isolated_tools is not None:
+            schemas = self.isolated_tools.schemas()
         from onecli.tool_discovery import Discovery
         discovery = Discovery(schemas, self.tracker.window)
-        if self.sandbox_tools is not None or self.request_budget_isolated:
+        if self.isolated_tools is not None or self.request_budget_isolated:
             discovery.enabled = False
         steps: list[Step] = []
         # Retry one consecutive empty response. Productive turns reset this
@@ -507,10 +631,43 @@ class Agent:
         self._meditating = False
         meditate_used = False
         empty_streak = 0
+        empty_retry_limit = self.empty_retries
+        if empty_retry_limit is None and self.session_id:
+            empty_retry_limit = 1
         boosted_max_tokens = 0
         recovery_prompt = None
         cutoff_retries = 0
         overflow_retries = 0
+        from onecli import session as session_store
+        if self.session_id:
+            try:
+                saved = session_store.load_records(self.session_id, 'execution_checkpoint')
+            except FileNotFoundError:
+                saved = []
+            if saved and saved[-1].get('status') != 'answered':
+                retry_state = saved[-1].get('retry_state', {})
+                empty_streak = retry_state.get('empty_streak', 0)
+                cutoff_retries = retry_state.get('cutoff_retries', 0)
+                overflow_retries = retry_state.get('overflow_retries', 0)
+
+        def save_execution_checkpoint(pending=(), status='running'):
+            if not self.session_id:
+                return
+            pending_actions = [{'call_id': c.id, 'name': c.name, 'input': c.arguments}
+                               for c in pending]
+            retry_state = {'empty_streak': empty_streak, 'cutoff_retries': cutoff_retries,
+                           'overflow_retries': overflow_retries}
+            session_store.append(self.session_id, {'kind': 'messages', 'messages': history}, durable=True)
+            record = {'kind': 'execution_checkpoint',
+                      'pending_actions': pending_actions, 'retry_state': retry_state,
+                      'status': status}
+            session_store.append(self.session_id, record, durable=True)
+            if self.execution_evidence:
+                self.execution_evidence.emit({
+                    'type': 'executor_checkpoint', 'session_id': self.session_id,
+                    'pending_actions': pending_actions, 'retry_state': retry_state,
+                    'status': status})
+        self._save_execution_checkpoint = save_execution_checkpoint
         # Low-progress checkpoint (loopguard): due after a run of discovery
         # rounds, sent as one request with tools withheld.
         self.loop.discovery_rounds = 0
@@ -563,7 +720,10 @@ class Agent:
             # No extra call or budget increase; single-step tool callers keep
             # their existing contract. A provider ignoring the empty tool
             # list still cannot execute a tool on this step.
-            final_step = self._last_step(index) and (self.max_steps or 0) > 1
+            wall_ceiling_final = (self.soft_turn_seconds is not None
+                                  and time.monotonic() - wall_started >= self.soft_turn_seconds)
+            final_step = ((self._last_step(index) and (self.max_steps or 0) > 1)
+                          or wall_ceiling_final)
             input_ceiling_final = False
             updating = not assessing and not final_step and cadence.due(time.monotonic())
             # Keep the tool declaration stable on the reserved answer step.
@@ -649,7 +809,8 @@ class Agent:
                     "The assessment was invalid; no tools executed. " + response_policy.ASSESS}]
             if final_step and not assessing:
                 request_history = request_history + [{"role": "user", "content": (
-                    "This is the final response step within the current budget. "
+                    ("The soft wall-clock limit was reached. " if wall_ceiling_final else
+                     "This is the final response step within the current budget. ") +
                     "Use the evidence already collected to answer the user's "
                     "request now. Do not call tools. Report useful findings, "
                     "verified artifacts, and what remains incomplete. Do not "
@@ -689,6 +850,7 @@ class Agent:
             # has already ended.
             # Persist only complete exchanges: every assistant tool call in
             # this snapshot has its result, so a resumed provider accepts it.
+            save_execution_checkpoint()
             self.on_event("checkpoint", {"messages": history})
             self.on_event("waiting", {"step": index})
             if self.turn_feedback is not None:
@@ -715,11 +877,17 @@ class Agent:
                     continue
                 if overflow:
                     return self._result("", steps, history, stopped="error",
+                                        failure={"stage": "provider_context"},
                                         error=(f"the conversation ({overflow[0]} tokens) "
                                                f"does not fit this model's {overflow[1]}-token "
                                                "context even after compacting"))
-                return self._result("", steps, history,
-                                    stopped="error", error=str(exc))
+                partial = _salvage_error(steps, getattr(exc, "partial_text", ""))
+                if isinstance(exc, PrefillTimeout) and not partial:
+                    partial = (f"The model did not respond within {exc.waited:g}s. "
+                               "You can retry the request.")
+                return self._result(partial, steps, history,
+                                    stopped="error", error=str(exc),
+                                    failure=failure_metadata(exc))
 
             overflow_retries = 0
             self.tracker.observe(request_history, turn.usage)
@@ -782,7 +950,12 @@ class Agent:
                     ctx.ACK_CONTINUATION})
                 continue
 
-            if checkpointing:
+            # A checkpoint is a decision only when the text is complete.
+            # Route cut-off text through the ordinary bounded recovery below;
+            # accepting it here bypassed that recovery and reported success.
+            cutoff_text = (not turn.tool_calls
+                           and turn.finish_reason in ("max_tokens", "length"))
+            if checkpointing and not cutoff_text:
                 if (turn.tool_calls and not checkpoint_final
                         and loops.checkpoint_commits(
                             turn.text or "",
@@ -819,21 +992,34 @@ class Agent:
                         "step": index, "decision": "commit"})
                     history.append({"role": "assistant", "content": turn.text})
                     continue
+                elif (checkpoint_final
+                        and (turn.text or "").lstrip().startswith(loops.COMMIT_PREFIX)):
+                    history.append({"role": "assistant", "content": turn.text})
+                    self.on_event("discovery_checkpoint", {
+                        "step": index, "decision": "unfinished"})
+                    return self._result(
+                        turn.text, steps, history, stopped="budget",
+                        error="Final checkpoint returned an unexecuted commitment; "
+                              "no further tools executed")
                 elif (turn.text or "").strip():
                     self.on_event("discovery_checkpoint", {
                         "step": index, "decision": "ask"})
-                    history.append({"role": "assistant", "content": turn.text})
-                    return self._result(turn.text, steps, history,
-                                        stopped="answered")
+                    # Let terminal checkpoint text use the same completion
+                    # checks as any other answer. A failed check still has to
+                    # respect this checkpoint's tool restrictions.
 
             if turn.tool_calls or (turn.text or "").strip():
                 empty_streak = 0
             if turn.tool_calls:
                 self.done_refusals = 0
 
-            if (turn.text or "").strip():
+            if (turn.text or "").strip() and not cutoff_text:
                 cadence.sent(time.monotonic())
                 self.on_event("assistant_text", {"text": turn.text})
+                if turn.tool_calls:
+                    # This is public text accompanying more work, not the
+                    # final answer. The caller can relay this event immediately.
+                    self.on_event("progress_update", {"text": turn.text})
             if not turn.tool_calls:
                 # A turn with neither text nor a tool call is a silent stall.
                 # Naming it beats printing nothing and exiting 0, which reads
@@ -850,13 +1036,28 @@ class Agent:
                     # tools have already done the work, and failing here
                     # discards all of it and reports "returned nothing" for a
                     # task that in fact completed.
-                    if self.empty_retries is None or empty_streak < self.empty_retries:
+                    if wall_ceiling_final:
+                        return self._result(_salvage(steps), steps, history, stopped="budget_time",
+                                            error="soft wall-clock limit reached; final response was empty")
+                    # Reasoning cut off before its close tag is unfinished
+                    # output, so it takes the cut-off bound, not the empty one.
+                    if turn.cut_thinking:
+                        retry = cutoff_retries < 2
+                        cutoff_retries += retry
+                    else:
+                        retry = empty_retry_limit is None or empty_streak < empty_retry_limit
+                    if retry:
                         empty_streak += 1
                         if turn.finish_reason in ("max_tokens", "length"):
                             boosted_max_tokens = self._boosted_max_tokens()
+                            history = self._make_room(history, index)
+                            bounded = loops.generation_ceiling(None, request_schemas, self.loop)
+                            limit_note = ("The output limit remains bounded. Take a smaller "
+                                          "tool step using the evidence already collected. "
+                                          if bounded else "The limit has been raised. ")
                             nudge = ("Your previous turn hit the output limit "
-                                     "before producing any visible text. The "
-                                     "limit has been raised. Keep any reasoning short. "
+                                     "before producing any visible text. "
+                                     + limit_note + "Keep any reasoning short. "
                                      "Continue unfinished work with tools; answer "
                                      "only when complete or genuinely blocked.")
                         else:
@@ -869,7 +1070,8 @@ class Agent:
                             "step": index,
                             "finish_reason": turn.finish_reason or "none",
                             "attempt": empty_streak,
-                            "max_tokens": boosted_max_tokens or self.max_tokens,
+                            "max_tokens": loops.generation_ceiling(
+                                boosted_max_tokens or self.max_tokens, request_schemas, self.loop),
                         })
                         recovery_prompt = nudge
                         continue
@@ -900,23 +1102,41 @@ class Agent:
                 # to the limit. Ending the run on it reports unfinished work
                 # as answered.
                 if turn.finish_reason in ("max_tokens", "length"):
+                    if wall_ceiling_final:
+                        return self._result(turn.text, steps, history, stopped="budget_time",
+                                            error="soft wall-clock limit reached; final response was truncated")
                     if cutoff_retries < 2:
                         cutoff_retries += 1
                         boosted_max_tokens = self._boosted_max_tokens()
+                        history = self._make_room(history, index)
                         self.on_event("cutoff_retry", {
-                            "step": index, "max_tokens": boosted_max_tokens})
-                        recovery_prompt = (
-                            "Your previous turn was cut off at the output limit, "
-                            "so any tool call in it was lost. The limit has been "
-                            "raised. Continue the task with tools, and write large "
-                            "files in several smaller writes or edits.")
+                            "step": index, "max_tokens": loops.generation_ceiling(
+                                boosted_max_tokens or self.max_tokens, request_schemas, self.loop)})
+                        bounded = loops.generation_ceiling(None, request_schemas, self.loop)
+                        limit_note = ("The output limit remains bounded. " if bounded
+                                      else "The limit has been raised. ")
+                        if any(s.tool_results for s in steps):
+                            recovery_prompt = (
+                                "Your previous turn was cut off at the output limit, "
+                                "so any tool call in it was lost. " + limit_note +
+                                "Continue the task with tools, and write large "
+                                "files in several smaller writes or edits.")
+                        else:
+                            # No tool ran in this run: a cut-off chat reply,
+                            # not a lost write. Telling the model to continue
+                            # "the task with tools" invented a task for a
+                            # greeting.
+                            recovery_prompt = (
+                                "Your previous reply was cut off at the output "
+                                "limit. Give a short, complete reply to my request "
+                                "instead.")
                         continue
                     return self._result(
                         _salvage(steps) or turn.text, steps, history,
                         stopped="truncated",
                         error=(f"turn {index} still hit the output limit after "
                                f"{cutoff_retries} retries; the run did not finish"))
-                if self.meditate and not meditate_used:
+                if self.meditate and not meditate_used and not wall_ceiling_final:
                     meditate_used = True
                     if (self.max_steps is None or self.max_steps - index >= 2) and not self._over_budget():
                         from onecli.meditate import REVIEW
@@ -930,6 +1150,10 @@ class Agent:
                     self._meditating = False
                 failed = self._done_check_failure()
                 if failed is not None:
+                    if wall_ceiling_final:
+                        return self._result(
+                            turn.text, steps, history, stopped="budget_time",
+                            error="soft wall-clock limit reached; done-check failed")
                     if self.done_refusals < DONE_CHECK_RETRIES:
                         self.done_refusals += 1
                         self.on_event("done_check_failed", {
@@ -945,14 +1169,20 @@ class Agent:
                                f"{failed[-400:]}"))
                 refusal = self._stop_refusal()
                 if refusal is not None:
+                    if wall_ceiling_final:
+                        return self._result(turn.text, steps, history, stopped="budget_time",
+                                            error="soft wall-clock limit reached; stop hook found unfinished work")
                     # A Stop hook said the work is not finished. Feed the reason
                     # back as a user turn so the model can act on it - the loop
                     # continuing with no explanation would just repeat itself.
                     history.append({"role": "user", "content": refusal})
                     continue
-                if (not self._last_step(index) and self.turn_feedback is not None
+                if (not wall_ceiling_final and not self._last_step(index) and self.turn_feedback is not None
                         and self.turn_feedback.consume(history, acknowledge=False)):
                     continue
+                if wall_ceiling_final:
+                    return self._result(turn.text, steps, history, stopped="budget_time",
+                                        error="soft wall-clock limit reached; work may be incomplete")
                 if input_ceiling_final:
                     # The ceiling, not the model, ended this run: tools were
                     # withheld and the reply is whatever fit. Reporting it as
@@ -967,24 +1197,28 @@ class Agent:
                                f"{self.max_input_tokens:,})"))
                 return self._result(turn.text, steps, history)
 
-            if self.request_budget_isolated and self.sandbox_tools is None:
+            if self.request_budget_isolated and self.isolated_tools is None:
                 return self._result("", steps, history, stopped="restricted",
                                     error="isolated request budget forbids all tool execution")
 
             if final_step:
                 return self._result(
-                    "", steps, history,
-                    stopped="budget_input" if input_ceiling_final else "budget",
+                    _salvage(steps), steps, history,
+                    stopped=("budget_input" if input_ceiling_final else
+                             "budget_time" if wall_ceiling_final else "budget"),
                     error=("model requested more tools on the final-response step "
                            "reserved by the cumulative input ceiling; no further "
                            "tools executed" if input_ceiling_final else
+                           "model requested more tools after the soft wall-clock limit; "
+                           "no further tools executed" if wall_ceiling_final else
                            "model requested more tools on the reserved "
                            "final-response step; no further tools executed"))
 
             history.append(self._assistant_message(turn))
 
             round_results: list[tuple[str, dict, str]] = []
-            for call in turn.tool_calls:
+            for call_index, call in enumerate(turn.tool_calls):
+                save_execution_checkpoint(turn.tool_calls[call_index:])
                 if self.run_limits and (call.name != 'web_fetch' or
                         call.arguments.get('url') not in self.run_limits['urls']):
                     return self._result('', steps, history, stopped='restricted',
@@ -992,28 +1226,47 @@ class Agent:
                 discovering = discovery.enabled and call.name == "tool_search"
                 verdict = self._gate(call, discovery=discovering)
                 call_started = time.monotonic()
+                source_before = None
+                if (verdict is None and call.name == 'read' and self.isolated_tools is None
+                        and not self.request_budget_isolated and isinstance(call.arguments.get('path'), str)):
+                    try:
+                        source_before = evidence.source_version(self.workspace, call.arguments['path'])
+                    except (OSError, evidence.ContextError) as exc:
+                        self.on_event('source_validation_skipped', {'path': call.arguments['path'], 'reason': str(exc)})
                 if verdict is None:
                     if discovering:
                         output = discovery.search(call.arguments.get("query"))
-                    elif self.sandbox_tools is not None:
-                        output = self.sandbox_tools.execute(call.name, call.arguments)
+                    elif self.isolated_tools is not None:
+                        output = self.isolated_tools.execute(call.name, call.arguments)
                     else:
-                        output = toolkit.run(call.name,
-                                     self.loop.clamp(call.name, call.arguments),
-                                     self.workspace, spill=self.spill,
-                                     jobs=self.jobs, asker=self.asker,
-                                     spawner=self.spawner, todos=self.todos,
-                                     path_guards=permissions.path_guards(self.guard),
-                                     policy=self._external_policy(),
-                                     trust_project=self.trust_project,
-                                     call_tool=self._code_caller(step),
-                                     room=self._result_room(history))
+                        from onecli.execution_evidence import call_scope
+                        with call_scope(call.id, call.name, self.execution_evidence):
+                            output = toolkit.run(call.name,
+                                         self.loop.clamp(call.name, call.arguments),
+                                         self.workspace, spill=self.spill,
+                                         jobs=self.jobs, asker=self.asker,
+                                         spawner=self.spawner, todos=self.todos,
+                                         path_guards=permissions.path_guards(self.guard),
+                                         policy=self._external_policy(),
+                                         trust_project=self.trust_project,
+                                         call_tool=self._code_caller(step),
+                                         room=self._result_room(history))
                 else:
                     output = f"blocked: {verdict.reason}"
                     step.denials.append((call.name, verdict.reason))
                     self.on_event("tool_denied",
                                   {"call": call, "verdict": verdict})
+                if verdict is None:
+                    denied_call, denied_streak = None, 0
+                else:
+                    key = (call.name, json.dumps(call.arguments, sort_keys=True, default=str))
+                    denied_streak = denied_streak + 1 if key == denied_call else 1
+                    denied_call = key
+                exit_code = getattr(output, "exit_code", None)
                 output = self._post_tool_use(call, output, verdict is None)
+                # Discovery compares tool evidence before our changing repeat
+                # notices and spill wrappers decorate it for the transcript.
+                round_results.append((call.name, call.arguments, output))
                 # A refused call counts as a repeat too. A model asking three
                 # times for a tool it is not allowed to have is the clearest
                 # loop there is, and the one a blocked-call-only path misses.
@@ -1024,7 +1277,7 @@ class Agent:
                 # feedback never pass through toolkit.run's spill. A sandboxed
                 # model cannot read a host spill path, so it gets truncation.
                 output = spilllib.apply(output, call.name,
-                                        None if self.sandbox_tools is not None
+                                        None if self.isolated_tools is not None
                                         else self.spill,
                                         self._result_room(history))
                 # Reap between tool calls, not only between turns: a job's
@@ -1034,24 +1287,50 @@ class Agent:
                     self.jobs.poll()
                 cadence.completed(output, denied=verdict is not None)
                 step.tool_results.append((call.name, output))
-                round_results.append((call.name, call.arguments, output))
                 self.on_event("tool_end", {"call": call, "output": output,
-                                           "denied": verdict is not None})
+                                           "denied": verdict is not None, "exit_code": exit_code})
                 # Asked of the list rather than switched on the tool name: the
                 # loop should not have to know which tool writes the plan.
                 if self.todos is not None and self.todos.take_change():
                     self.on_event("todos", self._todo_event())
-                history.append({
+                tool_message: dict = {
                     "role": "tool",
                     "tool_call_id": call.id,
                     "name": call.name,
                     "content": output,
-                })
+                }
+                verified_source = None
+                if source_before and not output.startswith(('error:', 'blocked:')):
+                    try:
+                        source_after = evidence.source_version(self.workspace, call.arguments['path'])
+                        if source_after == source_before:
+                            tool_message['_source_versions'] = dict([source_after])
+                            verified_source = source_after
+                            previous = ctx.source_versions(history).get(source_after[0])
+                            if previous is not None and previous != source_after[1]:
+                                tool_message['content'] += '\nSource content changed; earlier findings about this source are not current evidence.'
+                        else:
+                            self.on_event('source_validation_skipped', {'path': call.arguments['path'], 'reason': 'source changed during read'})
+                    except (OSError, evidence.ContextError) as exc:
+                        self.on_event('source_validation_skipped', {'path': call.arguments['path'], 'reason': str(exc)})
+                if self.isolated_tools is None and not self.request_budget_isolated:
+                    for kind, receipt in evidence.change_receipt(history, tool_message, call, self.workspace, verified_source):
+                        self.on_event(kind, receipt)
+                history.append(tool_message)
+                save_execution_checkpoint(turn.tool_calls[call_index + 1:])
                 if self.run_limits and (verdict is not None or
                         'verdict=BLOCK' in output or 'fetch refused' in output or
                         output.startswith(('blocked:', 'error:'))):
                     return self._result('', steps, history, stopped='budget',
                                         error='Research source access blocked; no retry or shell workaround')
+
+            if denied_call is not None and denied_streak >= MAX_REPEATED_DENIALS:
+                name, arguments = denied_call
+                return self._result(
+                    "", steps, history, stopped="denied",
+                    error=(f"stopped: the call {name} {arguments} was refused "
+                           f"{denied_streak} times in a row; change the request "
+                           "or the permissions and try again"))
 
             if loops.discovery_round(self.loop, round_results):
                 checkpoint_due = True
@@ -1069,13 +1348,15 @@ class Agent:
                 )
 
         return self._result(
-            steps[-1].turn.text if steps else "",
+            _salvage(steps),
             steps, history, stopped="budget",
             error=f"stopped after {self.max_steps} steps without a final answer",
         )
 
     def _result(self, text: str, steps: list[Step], history: list[dict],
-                stopped: str = "answered", error: str = "") -> Result:
+                stopped: str = "answered", error: str = "", *, failure: dict | None = None) -> Result:
+        if self._save_execution_checkpoint is not None:
+            self._save_execution_checkpoint(status=stopped)
         if not text.strip() and stopped in ("budget", "budget_input", "budget_usd"):
             text = next((step.turn.text for step in reversed(steps)
                          if step.turn.text.strip()), text)
@@ -1094,7 +1375,7 @@ class Agent:
                 break
         return Result(
             text=text, steps=steps, messages=history,
-            stopped=stopped, error=error,
+            stopped=stopped, error=error, failure=failure or {},
             compactions=[c.as_dict() for c in self.compactions],
             fallbacks=list(self.chain.history),
             resamples=sum(getattr(r.provider, "output_retries", 0)
@@ -1119,7 +1400,7 @@ class Agent:
 
     def _authorize_context(self, path):
         from onecli.context_contract import ContextError
-        if self.request_budget_isolated or self.sandbox_tools is not None:
+        if self.request_budget_isolated or self.isolated_tools is not None:
             raise ContextError('automatic context retrieval unavailable for sandbox adapters')
         if 'read' not in self.tool_names:
             raise ContextError('context retrieval requires host read capability')
@@ -1143,6 +1424,43 @@ class Agent:
         # once that it is counting tokens only.
         return bool(self.max_budget_usd) and self.meter.usd >= self.max_budget_usd
 
+    def _served_window(self) -> int | None:
+        """The window the CURRENT provider's server reported, or None.
+
+        Keyed by endpoint and model, so a fallback lane is judged by its own
+        server, never by the primary's window, a declared window or the
+        table. A miss is asked again after WINDOW_REPROBE_SECONDS.
+        """
+        base_url = str(getattr(self.provider, "base_url", "") or "")
+        if not base_url.startswith("http://"):
+            return None
+        key = (base_url, str(getattr(self.provider, "model", "") or ""))
+        known = self._served_windows.get(key)
+        if known is not None and (known[0] or time.monotonic() - known[1] < WINDOW_REPROBE_SECONDS):
+            return known[0]
+        window = config.served_context_window(base_url, model=key[1])
+        self._served_windows[key] = (window, time.monotonic())
+        return window
+
+    def _room_left(self, history: list[dict], schemas) -> int | None:
+        """Output tokens a local server has left in its window, or None.
+
+        A request with no max_tokens lets the server decode until the
+        context is full, and a self-hosted server run at its context edge is
+        where it breaks (SGLang with speculative decoding leaked KV slots
+        there and crashed). Only a window read from the server itself caps:
+        anything else is a guess about the model, not the process's ceiling.
+        The estimate can still run low; the server's refusal then names its
+        own count and _chat retries from that.
+        """
+        window = self._served_window()
+        if window is None:
+            return None
+        prompt = self.tracker.estimate(history)
+        if schemas:
+            prompt += ctx.estimate_tokens(json.dumps(schemas))
+        return max(REPLY_FLOOR_TOKENS, _edge_room(window, prompt))
+
     def _chat(self, history: list[dict], schemas,
               max_tokens: int | None = None, public_stream: bool = True,
               json_output: bool = False) -> Turn:
@@ -1157,23 +1475,60 @@ class Agent:
         rate-limited. Falling off the bottom re-raises the last failure, so a
         run whose whole chain is down fails loudly rather than hanging.
         """
-        # The kwarg is only sent when it is wanted, so a provider that
-        # predates the streaming contract stays callable.
-        extra = {"on_delta": self._delta} if self.stream and public_stream else {}
+        # Keep the explicit streaming contract; internal JSON calls and
+        # --no-stream still use the regular transport.
+        partial_chunks: list[str] = []
+        best_partial = ""
+        prefill_done = threading.Event()
+
+        def observe_delta(kind: str, chunk: str) -> None:
+            prefill_done.set()
+            if kind == "text":
+                partial_chunks.append(chunk)
+            self._delta(kind, chunk)
+
+        def wire_activity() -> None:
+            prefill_done.set()
+            self._wire_activity("wire", "x")
+
+        setattr(observe_delta, "wire_activity", wire_activity)
+        extra = {"on_delta": observe_delta} if self.stream and public_stream else {}
         ceiling = max_tokens or self.max_tokens
+        ceiling = loops.generation_ceiling(ceiling, schemas, self.loop)
         if self.run_limits:
             ceiling = _tighter(ceiling, self.run_limits['max_output_tokens'])
+        own_ceiling = ceiling
+        room = self._room_left(history, schemas)
+        ceiling = _tighter(own_ceiling, room)
+        self.edge_capped = room is not None and ceiling == room
+        waited_out = False
+        edge_retried = False
         while True:
             try:
                 if self.run_limits:
                     self.request_bytes_sent += run_limits.request_bytes(history, schemas)
                 chat = (getattr(self.provider, "chat_json", self.provider.chat)
                         if json_output else self.provider.chat)
-                turn = chat(
-                    history, schemas,
-                    temperature=self.temperature, max_tokens=ceiling,
-                    **extra,
-                )
+                wait_started = time.monotonic()
+                prefill_done = threading.Event()
+                partial_chunks.clear()
+                prompt_tokens = int(len(json.dumps([history, schemas], default=str)) / 3)
+
+                def prefill_progress(done: threading.Event = prefill_done) -> None:
+                    while not done.wait(PREFILL_PROGRESS_SECONDS):
+                        self.on_event("prefill_wait", {
+                            "waited_s": round(time.monotonic() - wait_started, 1),
+                            "prompt_tokens": prompt_tokens})
+
+                threading.Thread(target=prefill_progress, daemon=True).start()
+                try:
+                    turn = chat(
+                        history, schemas,
+                        temperature=self.temperature, max_tokens=ceiling,
+                        **extra,
+                    )
+                finally:
+                    prefill_done.set()
                 from onecli.providers.context_metrics import reported_cache
                 observation = {
                     'provider': self.chain.current.name,
@@ -1187,6 +1542,10 @@ class Agent:
                 lanehealth.mark_up(self.chain.current.name)
                 return turn
             except ProviderError as exc:
+                if partial_chunks:
+                    best_partial = "".join(partial_chunks).strip()
+                if best_partial:
+                    exc.partial_text = best_partial
                 # Record the refusal BEFORE deciding what to do with this turn.
                 # The window is what stops the NEXT run - and every other
                 # process sharing the state file - from walking into the same
@@ -1197,12 +1556,48 @@ class Agent:
                 # turn one bad payload into an outage.
                 if is_transient(exc):
                     lanehealth.mark_down(self.chain.current.name, str(exc)[:200])
+                edge = ctx.parse_edge_refusal(str(exc))
+                if edge and not edge_retried:
+                    # The prompt fits but the ceiling does not, and the server
+                    # named its own count of the prompt. Ask again from that
+                    # number; with no room left the refusal stands and the
+                    # loop compacts on it (parse_overflow).
+                    edge_retried = True
+                    room = _edge_room(edge[1], edge[0])
+                    if room >= REPLY_FLOOR_TOKENS:
+                        ceiling = _tighter(own_ceiling, room)
+                        self.edge_capped = ceiling == room
+                        self.on_event("edge_ceiling", {
+                            "input_tokens": edge[0], "n_ctx": edge[1], "max_tokens": ceiling})
+                        continue
                 if self.run_limits:
                     raise  # a bounded pilot must not silently spend on another lane
+                lane = restart_wait.lane_of(self.provider)
+                if (not waited_out and not self.chain.has_next()
+                        and restart_wait.is_drop(exc) and restart_wait.waits_for(lane)):
+                    # The last lane's server went away mid-turn. A self-hosted
+                    # one is usually being restarted by its service manager:
+                    # wait for it (bounded) and repeat this request once.
+                    waited_out = True
+                    waited = restart_wait.await_return(
+                        lane,
+                        notice=lambda line: self.on_event("backend_wait", {"note": line}),
+                        on_poll=lambda s: self.on_event("backend_wait", {"waited_s": s}))
+                    if waited is not None:
+                        self.on_event("backend_returned", {"waited_s": round(waited, 1)})
+                        continue
+                    raise ProviderError(
+                        f"{exc} - the model server did not come back within "
+                        f"{int(restart_wait.budget())}s") from exc
                 if not is_transient(exc) or not self.chain.has_next():
                     raise
                 note = self.chain.advance(str(exc)[:400])
                 self.on_event("fallback", note)
+                # The next lane has its own window (or none we may cap from).
+                room = self._room_left(history, schemas)
+                ceiling = _tighter(own_ceiling, room)
+                self.edge_capped = room is not None and ceiling == room
+                edge_retried = False
 
     def _admit_wire_request(self, body):
         """Count actual HTTP attempts, including retries hidden inside the wire."""
@@ -1238,16 +1633,23 @@ class Agent:
         help either, so the history is genuinely returned untouched.
         """
         keep_last = self.tracker.keep_last if keep_last is None else keep_last
+        requests = list(getattr(self, "_prior_requests", []))
+        if self._current_request is not None:
+            requests.append(self._current_request)
+        if self.turn_feedback is not None:
+            requests += self.turn_feedback.requests
+        protected = requests or None
         new_history, report = ctx.compact(
-            history, self._summarize, keep_last=keep_last, step=step)
+            history, self._summarize, keep_last=keep_last, step=step,
+            requests=protected)
         if report.failure == "transport":
             new_history, report = ctx.compact(
                 history, self._summarize, keep_last=keep_last,
-                step=step)
+                step=step, requests=protected)
         if report.failure in ("transport", "starved"):
             new_history, report = ctx.shrink(
                 history, keep_last=keep_last, step=step,
-                reason=report.error)
+                reason=report.error, requests=protected)
         if (report.ok and self._current_request is not None
                 and self._current_request not in new_history):
             # Policies and continuation nudges also use the user role. They
@@ -1298,13 +1700,14 @@ class Agent:
         "summarizer returned nothing" for a call that was never given room to
         answer.
         """
-        turn = self.provider.chat(
+        # Through _chat, so the call gets the same edge ceiling as a turn.
+        turn = self._chat(
             [
                 {"role": "system", "content": ctx.SUMMARY_INSTRUCTION},
                 {"role": "user", "content": _render_for_summary(
                     head, max_chars=self._summary_input_chars())},
             ],
-            None, temperature=self.temperature, max_tokens=self._summary_max_tokens(),
+            None, max_tokens=self._summary_max_tokens(), public_stream=False,
         )
         return turn.text or ""
 
@@ -1319,6 +1722,17 @@ class Agent:
         if self.max_tokens is None:
             return None
         return max(self.max_tokens, SUMMARY_MIN_TOKENS)
+
+    def _make_room(self, history: list[dict], step: int) -> list[dict]:
+        """Compact before a cut-off retry when the window was what cut it.
+
+        Raising a setting cannot help a turn capped by the room left in the
+        server's window: the retry would get the same cap, or a smaller one
+        once the recovery prompt is added. Only a shorter prompt raises it.
+        """
+        if not self.edge_capped or not ctx.has_compactable(history, self.tracker.keep_last):
+            return history
+        return self._compact(history, step, keep_last=self.tracker.keep_last)
 
     def _boosted_max_tokens(self) -> int:
         """A raised ceiling for a turn cut off at the output limit. With no
@@ -1348,6 +1762,10 @@ class Agent:
         """
         self.on_event("text_delta", {"kind": kind, "chunk": chunk})
 
+    def _wire_activity(self, kind: str, chunk: str) -> None:
+        """Report liveness from private turns without exposing their contents."""
+        self.on_event("wire_activity", {"kind": kind, "chars": len(chunk)})
+
     def _gate(self, call, discovery=False) -> Verdict | None:
         """Decide whether `call` may run. None means run it.
 
@@ -1363,7 +1781,7 @@ class Agent:
                 and call.name not in self.tool_names):
             return Verdict.deny("this tool requires an explicitly selected tool surface", source="tool-surface")
         if self.request_budget_isolated:
-            if self.sandbox_tools is None or not self.sandbox_tools.permits(call.name, call.arguments):
+            if self.isolated_tools is None or not self.isolated_tools.permits(call.name, call.arguments):
                 return Verdict.deny("tool outside isolated sandbox grant", source="request-budget")
         elif not discovery and call.name not in self.tool_names:
             return Verdict.deny("tool outside effective tool surface (mask and host capability intersection)", source="tool-surface")
@@ -1458,9 +1876,10 @@ class Agent:
                                  path_guards=permissions.path_guards(self.guard),
                                  trust_project=self.trust_project,
                                  jobs=self.jobs, asker=self.asker)
+            exit_code = getattr(output, "exit_code", None)
             output = self._post_tool_use(call, output, True)
             self.on_event("tool_end", {"call": call, "output": output,
-                                           "denied": verdict is not None})
+                                       "denied": False, "exit_code": exit_code})
             return output, False
         return call_tool
 
@@ -1517,7 +1936,9 @@ class Agent:
             proc = run_shell(self.done_check, cwd=self.workspace or None,
                              timeout=DONE_CHECK_TIMEOUT)
         except subprocess.TimeoutExpired:
+            self.on_event('acceptance_check', {'passed': False, 'reason': 'timeout'})
             return f"timed out after {DONE_CHECK_TIMEOUT}s"
+        self.on_event('acceptance_check', {'passed': proc.returncode == 0, 'exit_code': proc.returncode})
         if proc.returncode == 0:
             return None
         tail = (proc.stdout + proc.stderr).strip()[-DONE_CHECK_OUTPUT:]
@@ -1584,14 +2005,25 @@ SALVAGE_MAX_CHARS = 4000
 def _salvage(steps: list) -> str:
     """The best answer recoverable from a run that never produced a final one.
 
-    Preference order is the model's own words first - the last non-empty turn
-    text is an actual answer, just not the last one - and only then the tool
-    output, which is evidence rather than an answer and is labelled as such.
+    Prefer the latest public model text. Tool output is fallback evidence.
     """
     for step in reversed(steps):
         text = (getattr(step.turn, "text", "") or "").strip()
         if text:
             return text
+    return _tool_evidence(steps)
+
+
+def _salvage_error(steps: list, partial: str = "") -> str:
+    """Include completed tool evidence when a provider failure ends the run."""
+    text = partial or _salvage(steps)
+    evidence = _tool_evidence(steps)
+    if text and evidence:
+        return text + "\n\n" + evidence
+    return text or evidence
+
+
+def _tool_evidence(steps: list) -> str:
     lines: list[str] = []
     used = 0
     for step in reversed(steps):

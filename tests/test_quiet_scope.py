@@ -1,8 +1,11 @@
+import os
+
 import pytest
 from onecli import terminal, toolview
 from onecli.tools import search
 
 
+@pytest.mark.curses_ui
 @pytest.mark.parametrize('width', [40, 100])
 def test_compact_tools_keep_details_and_failures(width):
     ui = terminal.Surface()
@@ -36,6 +39,7 @@ def test_glob_prunes_archives_and_worktrees(tmp_path):
         path.mkdir(parents=True)
         (path / 'probe.py').write_text('needle')
     out = search.glob_files(str(tmp_path), '**/*.py')
+    out = out.replace(os.sep, '/')  # native separators on Windows
     assert '/src/probe.py' in out
     assert '/archive/' not in out and '/backups/' not in out and '/wt-old/' not in out
 
@@ -124,9 +128,14 @@ def _pruning_corpus(root):
 KEPT = {'src/ok.py', 'src/wt-notes.md', 'src/a.bakery.py', 'src/.bakrc'}
 
 
+def _rel(line, root):
+    # Split at the root, not at the first colon: a Windows path has a drive.
+    return line.removeprefix(f'{root}{os.sep}').replace(os.sep, '/')
+
+
 def _hits(out, root):
-    return {line.split(':', 1)[0].removeprefix(f'{root}/') for line in out.splitlines()
-            if line.startswith(f'{root}/') and ':1:' in line}
+    return {_rel(line.split(':1:', 1)[0], root) for line in out.splitlines()
+            if line.startswith(f'{root}{os.sep}') and ':1:' in line}
 
 
 class _AllowAll:
@@ -158,7 +167,7 @@ def test_glob_prunes_directories_not_files(tmp_path):
     _pruning_corpus(tmp_path)
     for out in (search.glob_files(str(tmp_path), '**/*'),
                 search._restricted_glob(tmp_path, '**/*', {}, [])):
-        found = {line.removeprefix(f'{tmp_path}/') for line in out.splitlines()
+        found = {_rel(line, tmp_path) for line in out.splitlines()
                  if line.startswith(str(tmp_path))}
         assert found == KEPT, out
 

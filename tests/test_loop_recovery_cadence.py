@@ -73,7 +73,9 @@ def test_long_silent_sequence_gets_measured_reminders_without_extra_requests(tmp
             return super().chat(messages, tools, **kwargs)
     wire = SlowWire(*[read_call(i) for i in range(8)], Turn(text='Verified'))
     seen = []
+    from onecli.loopguard import LoopGuard
     result = Agent(wire, str(tmp_path), max_steps=12,
+        loop_guard=LoopGuard(discovery_limit=0),  # isolate cadence from discovery policy
         progress_policy={'enabled': True, 'tool_calls': 0, 'seconds': 30},
         on_event=lambda k,d: seen.append((k,d))).run('inspect repeatedly for a cadence fixture')
     reminders = [m['content'] for req,_,_ in wire.requests for m in req

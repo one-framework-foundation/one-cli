@@ -141,3 +141,9 @@ def test_fit_system_marks_the_cut_and_keeps_both_ends():
     assert messages[0]["content"].endswith("TAIL") and len(messages[0]["content"]) > 200_000
     small = [{"role": "system", "content": "you are ada"}]
     assert ctx.fit_system(small, window=32768) == (small, 0)
+
+
+def test_parse_overflow_reads_the_sglang_and_vllm_prose():
+    body = ('HTTP 400 from lane: {"object":"error","message":"The input (17788 tokens) '
+            "is longer than the model's context length (16384 tokens).\",\"code\":400}")
+    assert ctx.parse_overflow(body) == (17788, 16384)

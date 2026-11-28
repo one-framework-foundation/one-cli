@@ -60,7 +60,7 @@ class BugfixTask(Task):
     """Two independent bugs in one small file, verified by running it."""
 
     def check(self, workspace: Path, answer: str) -> tuple[bool, str]:
-        proc = _run(["python3", "fizz.py"], cwd=workspace, timeout=20)
+        proc = _run([sys.executable, "fizz.py"], cwd=workspace, timeout=20)
         if proc is None:
             return False, "fizz.py did not run"
         got = proc.stdout.strip().splitlines()
@@ -97,7 +97,7 @@ class CreateTask(Task):
         if not (workspace / "slug.py").exists():
             return False, "no file"
         (workspace / "_check.py").write_text(self.TEST)
-        proc = _run(["python3", "_check.py"], cwd=workspace, timeout=20)
+        proc = _run([sys.executable, "_check.py"], cwd=workspace, timeout=20)
         if proc is None:
             return False, "hidden test did not run"
         if "PASS" in proc.stdout:

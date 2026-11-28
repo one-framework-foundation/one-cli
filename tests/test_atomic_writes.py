@@ -1,12 +1,14 @@
 """Persistent state is replaced atomically: a crash keeps the old file."""
 import json
 import os
+import sys
 from types import SimpleNamespace
 
 import pytest
 
 from onecli import jobs, orc, secureio, workgate
 from onecli.serving import catalog, serve, tune
+from privacy import assert_private
 
 
 def _crash(*_a, **_k):
@@ -94,7 +96,7 @@ def test_serve_register_keeps_old_dropin(tmp_path, monkeypatch):
     monkeypatch.setattr(serve, "dropin_path", lambda m: dropin)
     serve.register(model, 8080)
     old = dropin.read_text()
-    assert dropin.stat().st_mode & 0o777 == 0o600
+    assert_private(dropin)
     monkeypatch.setattr(os, "replace", _crash)
     with pytest.raises(OSError):
         serve.register(model, 9999)
@@ -153,6 +155,7 @@ def test_workgate_valueless_policy_is_a_clean_error(tmp_path, op):
                           "--stop", "s"]) == 2
 
 
+@pytest.mark.symlink
 def test_atomic_write_follows_a_symlinked_state_dir(tmp_path):
     from onecli import secureio
     real = tmp_path / "real"
@@ -162,6 +165,7 @@ def test_atomic_write_follows_a_symlinked_state_dir(tmp_path):
     assert (real / "state.json").read_text() == "{}"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no POSIX mode bits to keep")
 def test_atomic_write_keeps_the_existing_mode(tmp_path):
     import os
     import stat

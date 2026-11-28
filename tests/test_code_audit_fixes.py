@@ -4,6 +4,7 @@ from __future__ import annotations
 import http.server
 import json
 import os
+import shlex
 import subprocess
 import sys
 import threading
@@ -27,7 +28,8 @@ DENY_ENVELOPE = json.dumps({"hookSpecificOutput": {
 def _printer(tmp_path, text: str) -> str:
     script = tmp_path / "hook.py"
     script.write_text(f"import sys; sys.stdin.read(); print({text!r})")
-    return f"{sys.executable} {script}"
+    # Hooks run in bash: quoted, a Windows path keeps its spaces and backslashes.
+    return f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}"
 
 
 def test_pretooluse_hook_json_deny_on_exit_zero_blocks(tmp_path):
@@ -45,6 +47,7 @@ def test_subprocess_guard_json_deny_on_exit_zero_blocks(tmp_path):
     assert "no writes today" in verdict.reason
 
 
+@pytest.mark.symlink
 def test_path_rule_matches_through_symlinked_workspace(tmp_path):
     real = tmp_path / "real"
     real.mkdir()
@@ -93,6 +96,7 @@ def test_write_with_unencodable_content_leaves_file_intact(tmp_path):
     assert p.read_text() == "keep me"
 
 
+@pytest.mark.posix_bash
 def test_bash_tool_survives_non_utf8_output(tmp_path):
     out = shell.bash(str(tmp_path), "printf 'a\\xffb'")
     assert out.startswith("exit 0")
@@ -100,6 +104,10 @@ def test_bash_tool_survives_non_utf8_output(tmp_path):
 
 
 def _alive(pid: int) -> bool:
+    if sys.platform == "win32":
+        # os.kill(pid, 0) is CTRL_C_EVENT there, not a liveness probe.
+        from onecli import proctree
+        return proctree.windows_process_exists(pid)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -110,7 +118,11 @@ def _alive(pid: int) -> bool:
 def test_run_shell_timeout_kills_background_children(tmp_path):
     pidfile = tmp_path / "pid"
     with pytest.raises(subprocess.TimeoutExpired):
-        run_shell(f"sleep 30 & echo $! > {pidfile}; sleep 30", timeout=1,
+        # Quoted and slashed: a bare Windows path loses its backslashes and
+        # splits on the space in a user name inside bash.
+        # Git bash's $! is an MSYS pid; /proc/<pid>/winpid holds the Windows one.
+        record = "cat /proc/$!/winpid" if sys.platform == "win32" else "echo $!"
+        run_shell(f"sleep 30 & {record} > {shlex.quote(pidfile.as_posix())}; sleep 30", timeout=1,
                   cwd=str(tmp_path))
     pid = int(pidfile.read_text())
     deadline = time.monotonic() + 3

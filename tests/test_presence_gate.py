@@ -142,3 +142,21 @@ def test_no_reader_means_unknown_not_hidden(monkeypatch, rig):
     b = _backend()
     assert presence.status(b, fresh=True) == presence.UNKNOWN
     assert presence.refusal(b) == ""
+
+
+class _EmptyHealth(_Models):
+    """SGLang: `/health` answers 200 with an empty body."""
+
+    def do_GET(self):
+        if self.path == "/health":
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        super().do_GET()
+
+
+def test_an_empty_health_body_is_an_answer_not_offline(rig):
+    rig.srv = http.server.ThreadingHTTPServer(("127.0.0.1", rig.port), _EmptyHealth)
+    threading.Thread(target=rig.srv.serve_forever, daemon=True).start()
+    assert presence.status(_backend(), fresh=True) == presence.ONLINE

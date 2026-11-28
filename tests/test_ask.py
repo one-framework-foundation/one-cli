@@ -187,4 +187,16 @@ def test_in_the_terminal_ui_the_question_leaves_no_second_prompt(monkeypatch):
     result = asklib.Asker(out=out).ask("Fix it or report?", ["fix", "report"])
     assert result == "The person answered: fix"
     assert "> " not in out.getvalue()
-    assert out.getvalue().splitlines()[-1] == "  2) report"
+    assert "  2) report" in out.getvalue().splitlines()
+    assert not out.getvalue().rstrip().endswith(">")
+
+
+def test_exit_during_question_interrupts_without_recording_an_answer():
+    import pytest
+
+    asker = _asker(" /exit \n")
+    with pytest.raises(KeyboardInterrupt):
+        asker.ask("which file?", ["a", "b"])
+
+    assert asker.asked == []
+    assert "number" in asker.out.getvalue() and "/exit" in asker.out.getvalue()

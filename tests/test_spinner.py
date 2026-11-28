@@ -254,7 +254,7 @@ def test_the_rail_is_stopped_when_the_turn_ends(monkeypatch):
     assert started[0].stopped
 
 
-def _streaming_tracer(monkeypatch, out, err):
+def _streaming_tracer(monkeypatch, out, err, emit=None):
     """A tracer wired to captured streams, with the rail stubbed out."""
     from onecli import cli, spinner as spinlib
 
@@ -268,7 +268,42 @@ def _streaming_tracer(monkeypatch, out, err):
     monkeypatch.setattr(cli.sys, "stdout", out)
     monkeypatch.setattr(cli.sys, "stderr", err)
     state = {"step": 0, "stream": True, "streamed": False}
-    return cli._tracer(quiet=False, state=state, model="m"), state
+    return cli._tracer(quiet=False, state=state, model="m", emit=emit), state
+
+
+def test_streamed_tool_progress_is_printed_once_and_still_emitted(monkeypatch):
+    out, err = io.StringIO(), io.StringIO()
+    progress = []
+
+    def emit(kind, data):
+        if kind == "progress_update":
+            progress.append(data["text"])
+
+    trace, _ = _streaming_tracer(monkeypatch, out, err, emit=emit)
+    trace("waiting", {"step": 1})
+    for chunk in ("Checking ", "the config."):
+        trace("text_delta", {"kind": "text", "chunk": chunk})
+    trace("progress_update", {"text": "Checking the config."})
+
+    assert out.getvalue() == "Checking the config.\n"
+    assert err.getvalue() == ""
+    assert progress == ["Checking the config."]
+
+    trace("acknowledgment", {"text": "Checking the config."})
+    trace("waiting", {"step": 2})
+    trace("progress_update", {"text": "Checking the config."})
+
+    assert err.getvalue() == "Checking the config.\nChecking the config.\n"
+    assert progress == ["Checking the config.", "Checking the config."]
+
+
+def test_progress_with_unstreamed_text_is_still_printed(monkeypatch):
+    out, err = io.StringIO(), io.StringIO()
+    trace, _ = _streaming_tracer(monkeypatch, out, err)
+    trace("text_delta", {"kind": "text", "chunk": "Checking "})
+    trace("progress_update", {"text": "Checking the config."})
+
+    assert err.getvalue() == "Checking the config.\n"
 
 
 def test_a_tool_line_never_lands_on_the_end_of_a_streamed_sentence(monkeypatch):
@@ -312,6 +347,23 @@ def test_streaming_itself_is_not_broken_into_one_line_per_chunk(monkeypatch):
         trace("text_delta", {"kind": "text", "chunk": chunk})
 
     assert out.getvalue() == "the answer is 42"
+
+
+def test_wire_liveness_between_chunks_does_not_break_the_line(monkeypatch):
+    """The wire raises `wire_activity` for every SSE line, interleaved with the
+    deltas. It prints nothing, so it may not settle: in plain mode (ONE_PLAIN,
+    or Windows without _curses) that put a newline after every chunk.
+    """
+    out, err = io.StringIO(), io.StringIO()
+    trace, _ = _streaming_tracer(monkeypatch, out, err)
+
+    for chunk in ("the ", "answer ", "is 42"):
+        trace("wire_activity", {"kind": "wire", "chars": 1})
+        trace("text_delta", {"kind": "text", "chunk": chunk})
+        trace("wire_activity", {"kind": "wire", "chars": 1})
+
+    assert out.getvalue() == "the answer is 42"
+    assert err.getvalue() == ""
 
 
 def test_settle_closes_the_line_once_and_is_idempotent(monkeypatch):

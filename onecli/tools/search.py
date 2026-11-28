@@ -12,7 +12,7 @@ import threading
 import time
 from pathlib import Path
 
-from onecli import secureio
+from onecli import proctree, secureio
 from onecli.tools import fs, rank
 
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist",
@@ -57,7 +57,7 @@ def _pruned_dir(entry: str, fd: int) -> bool:
     if not skipped((entry,)):
         return False
     try:
-        return stat.S_ISDIR(os.stat(entry, dir_fd=fd, follow_symlinks=False).st_mode)
+        return stat.S_ISDIR(secureio.lstat_in(fd, entry).st_mode)
     except OSError:
         return False
 
@@ -264,31 +264,45 @@ def _rg_rows(rg: str, root: Path, p, glob: str, timeout: int):
     # the cap is still announced.
     rows = []
     deadline = time.monotonic() + timeout
+    # rg runs in a group of its own so a stop ends a wrapper's children too: a
+    # .cmd stand-in's grandchild would otherwise hold stdout open.
     with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          encoding="utf-8", errors="replace") as proc:
+                          encoding="utf-8", errors="replace",
+                          **proctree.group_kwargs()) as proc:
         assert proc.stdout is not None and proc.stderr is not None
+        timed_out = threading.Event()
+
+        def stop(expired: bool) -> None:
+            if expired:
+                timed_out.set()
+            try:
+                proctree.kill_group(proc.pid)
+            except OSError:
+                pass
+
         # The deadline is enforced by a timer, not only between lines: a search
         # that finds nothing prints nothing, and a silent rg over a whole home
-        # directory can run for many minutes.
-        watchdog = threading.Timer(timeout, proc.kill)
+        # directory can run for many minutes. The timer's own flag says it
+        # fired: Windows reports a killed process as exit 1, rg's "no match".
+        watchdog = threading.Timer(timeout, stop, args=(True,))
         watchdog.start()
         try:
             for line in proc.stdout:
                 if time.monotonic() > deadline:
-                    proc.kill()
-                    raise subprocess.TimeoutExpired(cmd, timeout)
+                    stop(True)
+                    break
                 rows.append(line.rstrip("\n"))
                 if len(rows) > rank.CANDIDATES:
-                    proc.kill()
+                    stop(False)
                     break
             else:
                 proc.wait(timeout=max(1.0, deadline - time.monotonic()))
-                if time.monotonic() >= deadline and proc.returncode not in (0, 1):
-                    raise subprocess.TimeoutExpired(cmd, timeout)
-                if proc.returncode not in (0, 1):
+                if not timed_out.is_set() and proc.returncode not in (0, 1):
                     raise RuntimeError(f"rg failed: {proc.stderr.read().strip()[:400]}")
         finally:
             watchdog.cancel()
+        if timed_out.is_set():
+            raise subprocess.TimeoutExpired(cmd, timeout)
     parsed = []
     for line in rows:
         name, sep, rest = line.partition("\0")
@@ -447,7 +461,7 @@ def _restricted_glob(root: Path, pattern: str, arguments: dict, guards: list) ->
                     if _pruned_dir(entry, fd):
                         continue
                     if segment == "**":
-                        if stat.S_ISDIR(os.stat(entry, dir_fd=fd, follow_symlinks=False).st_mode):
+                        if stat.S_ISDIR(secureio.lstat_in(fd, entry).st_mode):
                             pending.append((path / entry, remaining))
                     elif (needle in entry.lower() if needle and not rest
                           else fnmatchcase(entry, segment)):

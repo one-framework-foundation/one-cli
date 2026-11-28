@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from pathlib import Path
 
 from .bench import Task, _run, _tokens
@@ -383,7 +384,7 @@ wasted a round trip.
 # --------------------------------------------------------------------------
 
 def _suite(workspace: Path) -> tuple[bool, str]:
-    proc = _run(["python3", "-m", "unittest", "discover", "-q", "-s", "tests",
+    proc = _run([sys.executable, "-m", "unittest", "discover", "-q", "-s", "tests",
                  "-t", "."], cwd=workspace, timeout=60)
     if proc is None:
         return False, "suite did not run"
@@ -477,7 +478,7 @@ class FeatureTask(Task):
         if not ok:
             return False, f"regressed: {why}"
         (workspace / "tests/test_coupon_hidden.py").write_text(COUPON_TEST)
-        proc = _run(["python3", "-m", "unittest", "-q",
+        proc = _run([sys.executable, "-m", "unittest", "-q",
                      "tests.test_coupon_hidden"], cwd=workspace, timeout=60)
         (workspace / "tests/test_coupon_hidden.py").unlink()
         if proc is None:
@@ -718,7 +719,7 @@ class HardRefactorTask(Task):
         if not ok:
             return False, f"regressed: {why}"
         (workspace / "_check.py").write_text(REFACTOR_TEST)
-        proc = _run(["python3", "_check.py"], cwd=workspace, timeout=60)
+        proc = _run([sys.executable, "_check.py"], cwd=workspace, timeout=60)
         (workspace / "_check.py").unlink()
         if proc is None:
             return False, "hidden test hung"

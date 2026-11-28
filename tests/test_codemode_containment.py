@@ -86,6 +86,7 @@ def test_no_rules_keeps_the_unconfined_program(ws):
     assert "LEAK s3cret" in out
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="bwrap confinement is Linux-only")
 def test_confined_uses_mounted_target_of_venv_python(ws, monkeypatch):
     python = ws / "venv" / "bin" / "python3"
     python.parent.mkdir(parents=True)

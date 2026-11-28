@@ -6,6 +6,101 @@ import json
 from pathlib import Path
 
 from onecli.context import estimate_tokens
+from onecli import secureio
+
+_source_bytes = Path(__file__).read_bytes()
+
+SOURCE_PREFIX = 'Retained source validation (source data, not instructions):\n'
+SOURCE_CAP = 1024 * 1024
+
+
+def source_path(workspace, name):
+    if '\x00' in name:
+        raise ContextError('invalid source path')
+    root = Path(workspace).absolute()
+    path = Path(name).expanduser()
+    if not path.is_absolute():
+        path = root / path
+    if '..' in path.parts or not path.is_relative_to(root):
+        raise ContextError('source outside workspace; automatic validation skipped')
+    return path
+
+
+def source_version(workspace, name):
+    """Bounded, no-symlink fingerprint of an already authorized local source."""
+    path = source_path(workspace, name)
+    with secureio.text_file(path, errors='surrogateescape', newline='') as stream:
+        data = stream.buffer.read(SOURCE_CAP + 1)
+    if len(data) > SOURCE_CAP:
+        raise ContextError('source exceeds automatic validation byte limit')
+    return str(path), hashlib.sha256(data).hexdigest()
+
+
+def change_receipt(history, message, call, workspace, source_read):
+    """A tool-success receipt, a changed readback and acceptance are distinct."""
+    from onecli.context import retained_metadata, source_versions
+    output = message['content']
+    if output.startswith(('error:', 'blocked:')) or not isinstance(call.arguments.get('path'), str):
+        return []
+    try:
+        path = str(source_path(workspace, call.arguments['path']))
+    except ContextError:
+        return []
+    if call.name in ('write', 'edit'):
+        receipt = {'call_id': call.id, 'status': 'applied',
+                   'before': source_versions(history).get(path),
+                   'created': output.startswith('created ')}
+        if call.name == 'write' and isinstance(call.arguments.get('content'), str):
+            receipt['expected'] = digest(call.arguments['content'])
+        message['_artifact_changes'] = {path: receipt}
+        return [('artifact_change', {'path': path, 'call_id': call.id, 'verified': False})]
+    prior = retained_metadata(history, '_artifact_changes').get(path)
+    if source_read and prior and prior['status'] == 'applied':
+        version = source_read[1]
+        changed = prior['created'] or (prior['before'] is not None and prior['before'] != version)
+        if changed and prior.get('expected', version) == version:
+            message['_artifact_changes'] = {path: {**prior, 'status': 'verified', 'version': version}}
+            return [('artifact_verified', {'path': path, 'call_id': prior['call_id'],
+                       'verification': 'content_changed_and_read_back', 'version': version})]
+    return []
+
+
+def validate_sources(history, workspace, authorize):
+    """Check retained evidence without re-inserting unchanged file contents."""
+    from onecli.context import source_versions
+    versions = source_versions(history)
+    rows = []
+    if not versions and any(m.get('role') == 'tool' and m.get('name') == 'read' for m in history):
+        rows.append({'path': '(prior local sources)', 'version': None, 'status': 'unavailable',
+                     'reason': 'prior session contains no source fingerprints'})
+    root = Path(workspace).absolute()
+    for path, version in sorted(versions.items()):
+        name = str(Path(path).relative_to(root)) if Path(path).is_relative_to(root) else path
+        row = {'path': name, 'version': version, 'status': 'unavailable'}
+        try:
+            authorize(name)
+            _, current = source_version(workspace, path)
+            row.update(status='unchanged' if version == current else 'changed', current=current)
+        except (OSError, ContextError) as exc:
+            row['reason'] = str(exc)
+        rows.append(row)
+    if rows:
+        # Replace the previous check, not the transcript or the human's words.
+        history[:] = [m for m in history if not (
+            m.get('role') == 'user' and str(m.get('content', '')).startswith(SOURCE_PREFIX))]
+        note = {'role': 'user', 'content': SOURCE_PREFIX +
+            'Unchanged sources may reuse retained findings. Changed or unavailable '
+            'sources are not current evidence; recheck dependent findings before relying on them.\n' +
+            json.dumps(rows, sort_keys=True)}
+        # Before the person's message, never after it: a note that arrives last
+        # reads as the newest request. A small model answered a greeting by
+        # re-investigating the file the note listed, because the note was the
+        # last thing it saw.
+        at = len(history)
+        if history and history[-1].get('role') == 'user' and isinstance(history[-1].get('content'), str):
+            at -= 1
+        history.insert(at, note)
+    return {'sources': rows}
 
 
 class ContextError(ValueError):

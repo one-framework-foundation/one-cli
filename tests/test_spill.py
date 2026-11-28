@@ -8,9 +8,17 @@ which cannot write degrades to the old truncation instead of failing the run.
 from __future__ import annotations
 
 import re
+import shlex
+import sys
+from pathlib import Path
 
 from onecli import spill
 from onecli import tools as toolkit
+import pytest
+
+# The interpreter running the tests, for bash to call: on Windows a bare
+# python3 in Git Bash can be the Microsoft Store stub (exit 49).
+PYTHON = shlex.quote(Path(sys.executable).as_posix())
 
 
 BIG = "\n".join(f"line {i} of a very long build log" for i in range(4000))
@@ -25,11 +33,12 @@ def test_small_output_is_left_exactly_alone(tmp_path):
 
 
 def test_the_whole_output_is_on_disk_and_the_model_is_told_where(tmp_path):
-    store = spill.SpillStore("s1", tmp_path)
+    # A space in the path, as under a Windows profile like C:\Users\First Last.
+    store = spill.SpillStore("s1", tmp_path / "with space")
     out = spill.apply(BIG, "bash", store, ROOM)
 
     assert len(out) < len(BIG)
-    match = re.search(r"is at (\S+\.txt)", out)
+    match = re.search(r"is at (.+?\.txt)", out)
     assert match, out[:400]
     path = match.group(1)
     assert open(path).read() == BIG, "the file must hold every byte, not the preview"
@@ -77,20 +86,22 @@ def test_a_store_that_cannot_write_degrades_instead_of_failing(tmp_path):
     assert out.startswith("line 0 of")
 
 
+@pytest.mark.posix_bash
 def test_every_tool_goes_through_the_policy_including_new_ones(tmp_path):
     """The bound lives in run(), so a tool cannot forget to apply it."""
     store = spill.SpillStore("s2", tmp_path)
-    out = toolkit.run("bash", {"command": "python3 -c \"print('x'*80000)\""},
+    out = toolkit.run("bash", {"command": PYTHON + " -c \"print('x'*80000)\""},
                       str(tmp_path), spill=store, room=ROOM)
     assert "not shown" in out
     spilled = next((tmp_path / "s2").iterdir())
     assert len(spilled.read_text()) > 79_000
 
 
+@pytest.mark.posix_bash
 def test_bash_no_longer_truncates_before_the_policy_can_store_it(tmp_path):
     """The old shape lost the bytes inside the tool. This is that regression."""
     from onecli.tools import shell
-    raw = shell.bash(str(tmp_path), "python3 -c \"print('y'*80000)\"")
+    raw = shell.bash(str(tmp_path), PYTHON + " -c \"print('y'*80000)\"")
     assert len(raw) > 79_000
     assert "dropped" not in raw
 
@@ -99,11 +110,11 @@ def test_reading_a_spill_file_never_spills_again(tmp_path):
     """A read of a spill file was itself over the
     threshold, so it spilled to a new file with one more layer of line numbers;
     the model read that one, and so on - 34 files in one turn, no answer."""
-    store = spill.SpillStore("s1", tmp_path / "spills")
+    store = spill.SpillStore("s1", tmp_path / "spill files")
     wide = "\n".join(f"{i:6d}\tdef function_{i}(argument): return argument * {i}  # padding"
                      for i in range(1, 3000))
     out = spill.apply(wide, "bash", store, ROOM)
-    path = re.search(r"is at (\S+\.txt)", out).group(1)
+    path = re.search(r"is at (.+?\.txt)", out).group(1)
 
     offset, pages = 1, 0
     while True:
@@ -118,7 +129,7 @@ def test_reading_a_spill_file_never_spills_again(tmp_path):
         offset = int(match.group(1))
         assert pages < 200
     assert "  2999\t" in page, "paging must reach the end of the file"
-    assert sorted(p.name for p in (tmp_path / "spills" / "s1").iterdir()) == ["001-bash.txt"]
+    assert sorted(p.name for p in (tmp_path / "spill files" / "s1").iterdir()) == ["001-bash.txt"]
 
 
 def test_a_read_returns_the_whole_file_when_it_fits(tmp_path):

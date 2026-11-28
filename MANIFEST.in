@@ -13,7 +13,7 @@ exclude conftest.py
 prune tests
 include docs/support-matrix.md
 include scripts/check-release-rights.py
-include docs/release-rights.json
+exclude docs/release-rights.json
 include docs/configuration.md
 include scripts/update-config-docs.py
 

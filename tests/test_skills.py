@@ -29,6 +29,7 @@ def test_the_skill_tool_returns_the_whole_skill_in_one_call(tmp_path, monkeypatc
     ws.mkdir()
     folder = _skill(home / ".claude" / "skills", "schematic-drafting")
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
     out = toolkit.run("skill", {"name": "schematic-drafting"}, str(ws))
     assert "rule 2999:" in out
     assert str(folder) in out
@@ -44,6 +45,7 @@ def test_a_workspace_skill_overrides_the_home_one_by_name(tmp_path):
 
 def test_an_unknown_skill_names_the_ones_that_exist(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     _skill(tmp_path / ".claude" / "skills", "schematic-drafting")
     out = toolkit.run("skill", {"name": "nope"}, str(tmp_path))
     assert "no skill named 'nope'" in out and "schematic-drafting" in out

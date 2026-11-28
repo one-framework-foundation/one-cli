@@ -45,3 +45,10 @@ def test_check_mode_returns_one_for_stale_readme(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["update-readme.py", "--check"])
     assert MODULE.main() == 1
     assert "README.md is stale" in capsys.readouterr().err
+
+
+def test_runtime_dependencies_are_not_reported_as_stdlib_only():
+    facts = MODULE.project_facts({"version": "1", "requires-python": ">=3.10",
+                                  "dependencies": ["windows-curses; sys_platform == 'win32'"]})
+    assert "windows-curses" in facts
+    assert "standard-library runtime" not in facts

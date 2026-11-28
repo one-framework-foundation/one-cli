@@ -1,11 +1,11 @@
 """Release regressions: private history and operator-selected state roots."""
 import os
-import stat
 from types import SimpleNamespace
 
 import pytest
 
 from onecli import inputline, secureio, session
+from privacy import assert_private
 
 
 def test_prompt_history_is_private_even_with_permissive_umask(tmp_path, monkeypatch):
@@ -21,10 +21,11 @@ def test_prompt_history_is_private_even_with_permissive_umask(tmp_path, monkeypa
     finally:
         os.umask(old)
     assert history.read_text() == 'private prompt\n'
-    assert stat.S_IMODE(history.stat().st_mode) == 0o600
-    assert stat.S_IMODE(history.parent.stat().st_mode) == 0o700
+    assert_private(history)
+    assert_private(history.parent)
 
 
+@pytest.mark.symlink
 def test_symlinked_state_root_supports_session_append_without_following_children(tmp_path, monkeypatch):
     home = tmp_path / 'home'
     home.mkdir()
@@ -35,7 +36,7 @@ def test_symlinked_state_root_supports_session_append_without_following_children
     monkeypatch.setattr(session, 'SESSION_DIR', home / '.one-cli' / 'sessions')
     session.append('rc', {'kind': 'test', 'value': 'saved'})
     assert 'saved' in (target / 'sessions' / 'rc.jsonl').read_text()
-    assert stat.S_IMODE(target.stat().st_mode) == 0o700
+    assert_private(target)
     outside = tmp_path / 'outside'
     outside.write_text('keep')
     (target / 'sessions' / 'linked.jsonl').symlink_to(outside)
@@ -44,6 +45,7 @@ def test_symlinked_state_root_supports_session_append_without_following_children
     assert outside.read_text() == 'keep'
 
 
+@pytest.mark.symlink
 def test_history_writer_refuses_final_symlink(tmp_path):
     target = tmp_path / 'secret'
     target.write_text('keep')
@@ -56,6 +58,7 @@ def test_history_writer_refuses_final_symlink(tmp_path):
     assert target.read_text() == 'keep'
 
 
+@pytest.mark.symlink
 def test_state_root_exception_does_not_follow_child_directory_links(tmp_path, monkeypatch):
     home = tmp_path / 'home'
     home.mkdir()

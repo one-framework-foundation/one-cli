@@ -28,7 +28,7 @@ def test_relay_token_store_lives_under_the_running_user_home(monkeypatch):
     home = Path.home()
     for path in server.token_paths():
         assert path.is_relative_to(home), f"store outside the running user home: {path}"
-        assert not path.is_relative_to(Path(__file__).resolve().parents[2]), f"deployment checkout baked in: {path}"
+        assert not path.is_relative_to(ROOT), f"deployment checkout baked in: {path}"
 
 
 def test_relay_token_store_is_operator_configurable(monkeypatch, tmp_path):
@@ -51,7 +51,7 @@ def test_no_operator_home_paths_in_shipped_package():
     for path in sorted((ROOT / "onecli").rglob("*.py")):
         if "_vendor" in path.parts:
             continue
-        for number, line in enumerate(path.read_text().splitlines(), 1):
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             if re.search(r"/home/[A-Za-z0-9_-]+/", line) and "expanduser" not in line:
                 offenders.append(f"{path.relative_to(ROOT)}:{number}: {line.strip()}")
     assert not offenders, "operator home paths shipped in the package:\n" + "\n".join(offenders)

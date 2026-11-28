@@ -8,8 +8,8 @@ script, adds patterns for a particular publication - it is read at run time
 and never ships; publishing such a list would publish what it protects.
 
 Usage: ``leak-scan.py [ROOT] [--require-private]``. ROOT defaults to the
-current directory; in a git checkout the tracked files are scanned, otherwise
-every file. Exit 1 on any finding, 2 when ``--require-private`` is given and
+current directory and may name a single file; in a git checkout the tracked
+files are scanned, otherwise every file. Exit 1 on any finding, 2 when ``--require-private`` is given and
 the private list is missing. Findings print as ``path:line: category`` and
 never echo the matched value.
 """
@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import ast
 import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -100,29 +101,37 @@ def _generated(rel: Path) -> bool:
 
 
 def literal_path(node: ast.AST) -> str | None:
-    """Resolve string-only concatenation, Path division and path constructors."""
+    """Resolve string-only concatenation, Path division and path constructors.
+
+    Joined with '/' on every host: the patterns are written that way, and a
+    Windows backslash join would hide a split path from them.
+    """
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
     if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Div)):
         left, right = literal_path(node.left), literal_path(node.right)
         if left is not None and right is not None:
-            return left + right if isinstance(node.op, ast.Add) else os.path.join(left, right)
+            return left + right if isinstance(node.op, ast.Add) else posixpath.join(left, right)
         if isinstance(node.op, ast.Div) and (left is not None or right is not None):
-            return os.path.join(left or "<dynamic>", right or "<dynamic>")
+            return posixpath.join(left or "<dynamic>", right or "<dynamic>")
     if isinstance(node, ast.Call) and not node.keywords:
         name = ast.unparse(node.func)
         if name in ("Path", "pathlib.Path", "os.path.join", "posixpath.join"):
             parts = [literal_path(arg) for arg in node.args]
             if parts and any(part is not None for part in parts):
-                return os.path.join(*(part if part is not None else "<dynamic>" for part in parts))
+                return posixpath.join(*(part if part is not None else "<dynamic>" for part in parts))
     return None
 
 
 def scan(root: Path, patterns: dict[str, str]) -> list[tuple[str, int, str]]:
     compiled = {k: re.compile(v) for k, v in patterns.items()}
     findings: list[tuple[str, int, str]] = []
-    for path in list_files(root):
-        rel = path.relative_to(root).as_posix()
+    # A file argument scans that file. Passing it to list_files() asked git
+    # about a path that is not a directory, failed, and reported a clean tree
+    # with exit 0 - a silent pass on exactly the input someone checks by hand.
+    single = root.is_file()
+    for path in ([root] if single else list_files(root)):
+        rel = path.name if single else path.relative_to(root).as_posix()
         if path.resolve() == PRIVATE_LIST.resolve():
             continue
         # A symlink ships as its target string, so that is what to scan.
@@ -176,6 +185,9 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print("leak-scan: private pattern list absent, generic patterns only", file=sys.stderr)
     root = Path(args.root).resolve()
+    if not root.exists():
+        print(f"leak-scan: no such file or directory: {root}", file=sys.stderr)
+        return 2
     findings = scan(root, patterns)
     for rel, n, category in findings:
         print(f"{rel}:{n}: {category}")

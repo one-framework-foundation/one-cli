@@ -154,6 +154,24 @@ def test_a_declared_chain_is_used_when_the_operator_names_nothing(monkeypatch):
     assert chain.spares == ["declared"] and chain.source == "declared"
 
 
+def test_unapproved_paid_spare_is_filtered_before_health_checks(monkeypatch):
+    primary = be("primary", "http://127.0.0.1:5000/v1",
+                 fallback_names=["paid", "free"])
+    backends = {
+        "paid": be("paid", "https://openrouter.ai/api/v1"),
+        "free": be("free", "http://127.0.0.1:5001/v1"),
+    }
+    monkeypatch.setattr(config, "resolve", lambda name: backends[name])
+    checked = []
+    monkeypatch.setattr(fallback.lanehealth, "backend_unavailable",
+                        lambda b: checked.append(b.name) or "")
+
+    chain = fallback.build(primary, None, build_provider=_build, allow_paid=False)
+    assert chain.spares == ["free"]
+    assert checked == ["free"]
+    assert chain.warnings == ["skipped fallback paid: paid lane not allowed"]
+
+
 def test_a_name_that_resolves_to_nothing_warns_and_shortens_the_chain(monkeypatch):
     def resolve(name=None, **kw):
         if name == "ghost":

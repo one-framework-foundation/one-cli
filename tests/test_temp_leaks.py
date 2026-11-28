@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from onecli import pipereader, proctree
 from onecli.sandbox import bounded as bounded_sandbox
 from onecli.sandbox import quota as sandbox_quota
 from onecli.sandbox import shell as tool_sandbox
@@ -88,6 +89,12 @@ def test_run_shell_result_can_be_released(tmp_path, monkeypatch):
         def wait(self, timeout=None):
             return 0
 
+    def gone(pgid, force=True):
+        raise ProcessLookupError(pgid)
+
+    # The fake pid names no process; on Windows a real kill would also reach
+    # the patched Popen, through taskkill.
+    monkeypatch.setattr(proctree, "kill_group", gone)
     monkeypatch.setattr(tool_sandbox.subprocess, "Popen", lambda *a, **k: Fake())
     result = tool_sandbox.run_shell(source, stage, "true")
     assert result.workspace.is_dir()  # contract: retained for inspection
@@ -203,3 +210,36 @@ def test_multipart_filename_cannot_inject_headers(monkeypatch):
     assert body.count(b"--" + boundary) == 3
     head = body.split(b"DATA")[0]
     assert head.count(b"\r\n") == 4 + 4  # field part (4) + file part (4)
+
+
+def test_run_shell_reads_its_pipe_without_select(tmp_path, monkeypatch):
+    """Windows select() refuses pipes (WinError 10038); the sandbox read loop
+    must not need it."""
+    import selectors
+
+    source, stage = _roots(tmp_path)
+    monkeypatch.setattr(tool_sandbox, "unavailable", lambda: "")
+    monkeypatch.setattr(pipereader.sys, "platform", "win32")
+
+    def refuse(*a, **k):
+        raise OSError(10038, "An operation was attempted on something that is not a socket")
+    monkeypatch.setattr(selectors, "DefaultSelector", refuse)
+
+    class Fake:
+        pid = 2 ** 22 + 1
+        returncode = 0
+
+        def __init__(self):
+            r, w = os.pipe()
+            os.write(w, b"from the sandbox\n")
+            os.close(w)
+            self.stdout = os.fdopen(r, "rb")
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(tool_sandbox.subprocess, "Popen", lambda *a, **k: Fake())
+    monkeypatch.setattr(tool_sandbox.proctree, "kill_group", lambda pid: None)
+    result = tool_sandbox.run_shell(source, stage, "true")
+    assert result.output == "from the sandbox\n"
+    tool_sandbox.release(result)

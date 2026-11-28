@@ -56,6 +56,8 @@ class Replay:
 
 def _agent(tmp_path, provider, **kw):
     (tmp_path / "small.txt").write_text("evidence\n")
+    from onecli.loopguard import LoopGuard
+    kw.setdefault("loop_guard", LoopGuard(discovery_limit=0))  # isolate input accounting
     kw.setdefault("max_steps", 30)
     kw.setdefault("context_window", WINDOW)
     kw.setdefault("max_input_tokens", CEILING)

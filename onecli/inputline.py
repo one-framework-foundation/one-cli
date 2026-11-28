@@ -53,6 +53,13 @@ _armed = False
 
 def install(commands, workspace: str = ".") -> bool:
     """Arm history and completion for this session. False if unavailable."""
+    completer = Completer(commands, workspace)
+    from onecli import terminal
+    # The full-screen surface draws the command menu and completes on Tab by
+    # itself; only its history comes from readline. Windows has no readline,
+    # and without this the menu and Tab stayed dead there.
+    if terminal.ACTIVE is not None:
+        terminal.ACTIVE.completer = completer
     try:
         import readline
     except ImportError:                                     # pragma: no cover
@@ -61,10 +68,7 @@ def install(commands, workspace: str = ".") -> bool:
     global _armed
     _armed = True
     _load_history(readline)
-    completer = Completer(commands, workspace)
-    from onecli import terminal
     if terminal.ACTIVE is not None:
-        terminal.ACTIVE.completer = completer
         terminal.ACTIVE.history = [readline.get_history_item(i) for i in range(1, readline.get_current_history_length() + 1)]
         terminal.ACTIVE.history_index = len(terminal.ACTIVE.history)
     readline.set_completer(completer)
@@ -218,13 +222,26 @@ def read(prompt: str, more: str = "") -> str:
     from onecli import terminal
     if terminal.ACTIVE is not None:
         return terminal.ACTIVE.read(prompt)
-    line = input(mark(prompt))
+    line = entry(mark(prompt))
     while _continues(line):
-        line = line[:-1] + "\n" + input(mark(more or prompt))
+        line = line[:-1] + "\n" + entry(mark(more or prompt))
     # A doubled backslash at the very end is how a line that really does end in
     # a backslash is typed. It is unescaped here and nowhere else: touching the
     # rest of the line would rewrite backslashes inside the user's own text.
     return line[:-1] if line.endswith("\\\\") else line
+
+
+def entry(prompt: str) -> str:
+    """`input()`, with a line holding only Ctrl-D read as end of input.
+
+    Without readline underneath (Windows) the console does not treat Ctrl-D as
+    EOF: it arrives as a literal \\x04 and Enter sent it to the model as a
+    prompt. The hints say ctrl-d leaves, so it leaves everywhere.
+    """
+    line = input(prompt)
+    if line.strip() == "\x04":
+        raise EOFError
+    return line
 
 
 def _continues(line: str) -> bool:
@@ -240,4 +257,4 @@ def mark(prompt: str) -> str:
     return ESCAPE.sub(RL_START + r"\1" + RL_END, prompt)
 
 
-__all__ = ["install", "read", "mark", "Completer", "HISTORY"]
+__all__ = ["install", "read", "entry", "mark", "Completer", "HISTORY"]

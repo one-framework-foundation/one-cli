@@ -11,9 +11,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from onecli import codemode, config, drivers, harnesses, jobs, loopguard, orc, permissions, subagent, tasks
+from onecli import codemode, config, proctree, drivers, harnesses, jobs, loopguard, orc, permissions, subagent, tasks
 from onecli.evals import arena, arena_parity, bench, stress, stresslane
 from onecli.tools import fs, search, shell
+from privacy import assert_private
 
 
 @pytest.fixture
@@ -53,7 +54,8 @@ def test_adapter_key_files_are_private(tmp_path, name, public_umask):
     build(c)
     keyfiles = [p for p in c.cfg_dir.rglob('*') if p.is_file() and c.key in p.read_text()]
     assert keyfiles
-    assert all(p.stat().st_mode & 0o777 == 0o600 for p in keyfiles)
+    for p in keyfiles:
+        assert_private(p)
 
 
 @pytest.mark.parametrize('probe', [False, True])
@@ -63,7 +65,7 @@ def test_eval_config_private_and_removed_on_every_exit(tmp_path, monkeypatch, pr
     backend = config.Backend(name='test', model='test', base_url='https://example.test/v1', api_key='secret')
     def build(c):
         captured.append(c.cfg_dir)
-        assert c.cfg_dir.stat().st_mode & 0o777 == 0o700
+        assert_private(c.cfg_dir)
         (c.cfg_dir / 'secret').write_text('secret')
         if failure == 'build':
             raise ValueError('bad adapter')
@@ -90,19 +92,37 @@ def test_eval_config_private_and_removed_on_every_exit(tmp_path, monkeypatch, pr
 
 
 @pytest.mark.parametrize('kind', ['absolute', 'home'])
+@pytest.mark.symlink
 def test_deny_anchor_resolves_literal_symlink(tmp_path, monkeypatch, kind):
     real = tmp_path / 'real'
     real.mkdir()
     link = tmp_path / 'link'
     link.symlink_to(real, target_is_directory=True)
     monkeypatch.setenv('HOME', str(link))
+    # Windows expands `~` from USERPROFILE, not HOME.
+    monkeypatch.setenv('USERPROFILE', str(link))
     pattern = f'Read(/{link}/**)' if kind == 'absolute' else 'Read(~/secret/**)'
     target = real / 'file' if kind == 'absolute' else real / 'secret' / 'file'
     guard = permissions.PermissionGuard(deny=permissions.parse_rules([pattern]), workspace=str(tmp_path))
     assert not guard.check('read', {'path': str(target)}, False).allowed
 
 
+@pytest.mark.parametrize('clause,expected', [
+    ('/C:\\data\\a\\link/**', 'C:/data/a/link/**'),
+    ('/C:/data/a/**', 'C:/data/a/**'),
+    ('C:\\data\\a\\*.py', 'C:/data/a/*.py'),
+    ('src/**/config.py', 'src/**/config.py'),
+])
+def test_a_windows_deny_clause_names_its_drive(clause, expected):
+    # A `/` before the drive left the prefix unresolvable, so an absolute deny
+    # rule never matched on Windows. The POSIX reading is unchanged.
+    assert permissions._windows_clause(clause, True) == expected
+    assert permissions._windows_clause(clause, False) == clause
+
+
 def stopped(pid):
+    if sys.platform == 'win32':
+        return not proctree.windows_process_exists(pid)
     try:
         state = Path(f'/proc/{pid}/stat').read_text().split(') ', 1)[1].split()[0]
         return state == 'Z'
@@ -123,7 +143,15 @@ def test_close_kills_term_ignoring_child_after_leader_exit(tmp_path, monkeypatch
     store = jobs.JobStore('test', tmp_path / 'jobs')
     ready = tmp_path / 'ready'
     source = f'import os,signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); open({str(ready)!r},"w").write(str(os.getpid())); time.sleep(30)'
-    job = store.start(f'{shlex.quote(sys.executable)} -c {shlex.quote(source)} &', str(tmp_path))
+    if sys.platform == 'win32':
+        # Jobs run PowerShell here, which has no trailing `&`.
+        child = tmp_path / 'child.py'
+        child.write_text(source)
+        command = (f"Start-Process -NoNewWindow -FilePath '{sys.executable}' "
+                   f"-ArgumentList '\"{child}\"'")
+    else:
+        command = f'{shlex.quote(sys.executable)} -c {shlex.quote(source)} &'
+    job = store.start(command, str(tmp_path))
     try:
         wait_until(ready.exists)
         pid = int(ready.read_text())
@@ -134,12 +162,13 @@ def test_close_kills_term_ignoring_child_after_leader_exit(tmp_path, monkeypatch
         wait_until(lambda: stopped(pid))
     finally:
         try:
-            os.killpg(job.proc.pid, signal.SIGKILL)
+            proctree.kill_group(job.proc.pid)
         except ProcessLookupError:
             pass
         job.proc.wait(timeout=3)
 
 
+@pytest.mark.skipif(sys.platform == 'win32', reason='asserts the POSIX SIGTERM-then-SIGKILL escalation')
 def test_task_cancel_escalates_and_reaps(tmp_path, monkeypatch):
     monkeypatch.setattr(jobs, 'GRACE', .05)
     proc = subprocess.Popen([sys.executable, '-u', '-c',
@@ -237,7 +266,7 @@ def test_bad_config_item_is_named_and_skipped(tmp_path, loader, shape, value):
         assert 'good' in configs
 
 
-@pytest.mark.parametrize('symlink', [False, True])
+@pytest.mark.parametrize('symlink', [False, pytest.param(True, marks=pytest.mark.symlink)])
 def test_restricted_glob_does_not_hint_denied_names(tmp_path, symlink):
     outside = tmp_path / 'outside'
     outside.mkdir()
@@ -254,6 +283,7 @@ def test_restricted_glob_does_not_hint_denied_names(tmp_path, symlink):
     assert 'confidential.txt' not in out
 
 
+@pytest.mark.symlink
 def test_missing_hint_never_follows_symlink(tmp_path):
     outside = tmp_path / 'outside'
     outside.mkdir()

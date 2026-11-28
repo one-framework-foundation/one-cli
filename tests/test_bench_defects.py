@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 
 from onecli import loopguard as loops
 from onecli.providers.base import ToolCall
 from onecli.tools import shell
+import pytest
 
 
 
@@ -69,7 +71,11 @@ def test_stash_pop_after_an_empty_push_is_refused(tmp_path):
     assert (tmp_path / "mine.txt").exists()
 
 
+@pytest.mark.posix_bash
+@pytest.mark.windows
 def test_a_background_process_ends_with_the_session(tmp_path):
+    import time
+
     out = shell.bash(str(tmp_path), "sleep 60 > /dev/null 2>&1 &")
     assert "left a process running in the background" in out
     pgid = int(out.split("process group ")[1].split(")")[0])
@@ -79,13 +85,14 @@ def test_a_background_process_ends_with_the_session(tmp_path):
     for _ in range(50):
         if not shell._group_alive(pgid):
             break
-        subprocess.run(["sleep", "0.05"])
+        time.sleep(0.05)
     assert not shell._group_alive(pgid)
     assert "background" not in shell.bash(str(tmp_path), "true")
 
 
 
 
+@pytest.mark.posix_bash
 def test_shell_session_state_survives_a_reload(tmp_path):
     import importlib
 
@@ -139,6 +146,7 @@ def _repo_with_their_stash(tmp_path):
     return repo
 
 
+@pytest.mark.posix_bash
 def test_a_quiet_or_short_form_stash_that_saved_work_can_be_popped(tmp_path):
     repo = _repo_with_their_stash(tmp_path)
     shell.bash(repo, "git stash")
@@ -162,16 +170,31 @@ def test_stash_and_pop_in_one_command_is_refused(tmp_path):
     assert not (tmp_path / "theirs.txt").exists()
 
 
-def test_reap_leaves_a_reused_pgid_alone(tmp_path):
+@pytest.mark.posix_bash
+@pytest.mark.windows
+def test_reap_leaves_a_reused_pgid_alone(tmp_path, monkeypatch):
+    # On Windows the record holds the command's Job Object handle, so a
+    # record naming another handle is the reused-pid case there.
+    import sys
+    from onecli import proctree
     out = shell.bash(str(tmp_path), "sleep 60 > /dev/null 2>&1 &")
     pgid = int(out.split("process group ")[1].split(")")[0])
     command, member = shell._LEFT_RUNNING[pgid]
     shell._LEFT_RUNNING[pgid] = (command, member.split(":")[0] + ":0")  # a different process
+    job = proctree._JOBS.get(pgid)
+    closed = []
+    monkeypatch.setattr(proctree, "_job_close", closed.append)
     assert shell.reap() == []
-    assert shell._group_alive(pgid)
-    import os
-    import signal
-    os.killpg(pgid, signal.SIGTERM)
+    if sys.platform == "win32":
+        assert closed == [job] and proctree._job_active(job)
+        proctree._job_terminate(job)
+        monkeypatch.undo()
+        proctree._job_close(job)
+    else:
+        assert shell._group_alive(pgid)
+        import os
+        import signal
+        os.killpg(pgid, signal.SIGTERM)
 
 
 def test_a_silent_rg_is_stopped_at_its_deadline(tmp_path):
@@ -183,8 +206,56 @@ def test_a_silent_rg_is_stopped_at_its_deadline(tmp_path):
     import pytest
 
     from onecli.tools import search
+    if sys.platform == "win32":
+        # Windows runs a .cmd, never a #! script (WinError 193).
+        fake = tmp_path / "rg.cmd"
+        fake.write_text(f'@"{sys.executable}" -c "import time; time.sleep(30)"\n')
+    else:
+        fake = tmp_path / "rg"
+        fake.write_text("#!/bin/sh\nexec sleep 30\n")
+        fake.chmod(0o755)
+    plan = SimpleNamespace(ignore_case=False, backend="x")
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        search._rg_rows(str(fake), tmp_path, plan, "", 1)
+    assert time.monotonic() - started < 5
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX stand-ins for the Windows cases")
+def test_a_killed_rg_that_exits_1_is_still_a_timeout(tmp_path, monkeypatch):
+    # Windows ends a killed process with exit code 1, which is rg's "no
+    # match"; a search the watchdog stopped must still raise, whatever the code.
+    import signal
+    from types import SimpleNamespace
+
+    from onecli.tools import search
+
+    class WindowsExit(subprocess.Popen):
+        def wait(self, timeout=None):
+            if super().wait(timeout) == -signal.SIGKILL:
+                self.returncode = 1
+            return self.returncode
+
+    monkeypatch.setattr(search.subprocess, "Popen", WindowsExit)
     fake = tmp_path / "rg"
     fake.write_text("#!/bin/sh\nexec sleep 30\n")
+    fake.chmod(0o755)
+    plan = SimpleNamespace(ignore_case=False, backend="x")
+    with pytest.raises(subprocess.TimeoutExpired):
+        search._rg_rows(str(fake), tmp_path, plan, "", 1)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX stand-in for a .cmd wrapper")
+def test_a_wrapped_rg_is_stopped_with_its_children(tmp_path):
+    # A wrapper's child holds stdout open after the wrapper dies, so the stop
+    # must end the whole group or the read blocks until the child is done.
+    import time
+    from types import SimpleNamespace
+
+    from onecli.tools import search
+
+    fake = tmp_path / "rg"
+    fake.write_text("#!/bin/sh\nsleep 30\n")
     fake.chmod(0o755)
     plan = SimpleNamespace(ignore_case=False, backend="x")
     started = time.monotonic()

@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import http.server
-import stat
 import threading
 
 import pytest
 
 from onecli import cli, config, onboard
 from onecli.serving import cli as serving_cli
+from privacy import assert_private
 
 
 @pytest.fixture
@@ -58,8 +58,8 @@ def test_detect_local_probes_ollama_and_lm_studio(monkeypatch):
 def test_dropin_is_private_readable_and_never_overwritten(empty_home):
     path = onboard.write_dropin("openai", onboard.dropin_values(
         "https://api.openai.com/v1", config.WIRE_OPENAI, "m1", key="sk-secret"))
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    assert_private(path)
+    assert_private(path.parent)
     b = config._backend_from_env(path)
     assert (b.base_url, b.model, b.api_key) == ("https://api.openai.com/v1", "m1", "sk-secret")
     with pytest.raises(FileExistsError):

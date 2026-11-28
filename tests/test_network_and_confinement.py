@@ -14,6 +14,7 @@ from onecli.providers.base import ProviderError
 
 @pytest.mark.parametrize('name', ['AGENTS.md', 'CLAUDE.md', 'SOUL.md'])
 @pytest.mark.parametrize('ancestor', [False, True])
+@pytest.mark.symlink
 def test_context_symlink_refused(tmp_path, capsys, name, ancestor):
     root = tmp_path / 'repo'
     root.mkdir()
@@ -26,7 +27,7 @@ def test_context_symlink_refused(tmp_path, capsys, name, ancestor):
     link.symlink_to(outside)
     assert 'PRIVATE_CONTEXT_SENTINEL' not in permissions.project_context(str(workspace), str(tmp_path / 'home'))
     if not ancestor or name != 'SOUL.md':
-        assert str(link) in capsys.readouterr().err
+        assert repr(str(link)) in capsys.readouterr().err
 
 
 def test_flag_endpoint_error_never_discovers(tmp_path, monkeypatch):

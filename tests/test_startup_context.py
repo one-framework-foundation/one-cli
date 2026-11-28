@@ -95,3 +95,26 @@ def test_history_without_system_does_not_duplicate_context():
     args = SimpleNamespace(_session_start_context='current')
     refreshed = cli._startup_history(args, [{'role': 'user', 'content': 'hi'}])
     assert cli._startup_history(args, refreshed) == refreshed
+
+
+@pytest.mark.parametrize('interactive', [False, True])
+def test_system_file_resume_refreshes_policy_preserving_conversation(harness, tmp_path, monkeypatch, interactive):
+    args, seen, _ = harness
+    args = [a for a in args if a not in ('--system', 'fixture policy')]
+    policy = tmp_path / 'current-system.md'
+    policy.write_text('current policy: simple Dutch; preserve Leader')
+    saved = [{'role': 'system', 'content': 'obsolete policy'},
+             {'role': 'user', 'content': 'keep Leader'},
+             {'role': 'assistant', 'content': 'understood'}]
+    session.append('saved', {'kind': 'messages', 'messages': saved})
+    args += ['--system-file', str(policy), '--resume', 'saved']
+    if interactive:
+        prompts = iter(['continue', '/exit'])
+        monkeypatch.setattr('builtins.input', lambda *a: next(prompts))
+    else:
+        args += ['--json', 'continue']
+    assert cli.main(args) == 0
+    assert 'current policy: simple Dutch; preserve Leader' in seen[-1][0]['content']
+    assert 'obsolete policy' not in str(seen[-1])
+    assert seen[-1][1:3] == saved[1:]
+    assert str(seen[-1]).count('startup-sentinel-resume') == 1

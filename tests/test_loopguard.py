@@ -286,3 +286,65 @@ def test_the_lookup_note_names_the_resolving_tool(monkeypatch):
     note = loops.lookup_note(request, {"grep", "lookup"})
     assert "`lookup` with these names" in note and '"Coast Road"' in note
     assert loops.lookup_note("Fix the Coast Road parser.", {"grep", "lookup"}) == ""
+
+
+def test_committed_shell_reads_exhaust_action_window():
+    guard = loops.LoopGuard()
+    loops.committed(guard, 'COMMIT: edit the selected page')
+    for index in range(loops.POST_COMMIT_LIMIT):
+        due = loops.discovery_round(
+            guard, [('bash', {'command': f'cat source{index}.js'}, 'exit 0\nsource')])
+    assert due
+    assert guard.discovery_rounds == loops.POST_COMMIT_LIMIT
+
+
+def test_committed_native_reads_exhaust_action_window():
+    guard = loops.LoopGuard()
+    loops.committed(guard, 'COMMIT: edit the selected page')
+    for index in range(loops.POST_COMMIT_LIMIT):
+        due = loops.discovery_round(
+            guard, [('read', {'path': f'source{index}.js'}, 'source')])
+    assert due
+    assert guard.discovery_rounds == loops.POST_COMMIT_LIMIT
+
+
+def test_labeled_shell_reads_cannot_reset_committed_action_window():
+    guard = loops.LoopGuard()
+    loops.committed(guard, 'COMMIT: edit the selected page')
+    for index in range(loops.POST_COMMIT_LIMIT):
+        due = loops.discovery_round(guard, [
+            ('bash', {'command': f'echo ===PAGE=== && sed -n 1,120p source{index}.js'},
+             'exit 0\n===PAGE===\nsource')])
+    assert due
+    assert guard.discovery_rounds == loops.POST_COMMIT_LIMIT
+
+
+def test_shell_labels_do_not_accept_a_checkpoint_as_action():
+    calls = [('bash', {'command': 'echo ===PAGE=== && cat page.html'})]
+    assert not loops.checkpoint_commits('', calls)
+
+
+def test_shell_labels_preserve_actual_writes_as_actions():
+    for command in ('echo content > page.html', 'echo label && sed -i s/a/b/ page.html',
+                    'echo label && python3 build.py', 'echo `touch page.html`',
+                    'echo $(touch page.html)', 'echo label | tee page.html'):
+        assert not loops.reads_only('bash', {'command': command})
+
+
+def test_reload_changes_label_accounting_for_existing_guard():
+    import importlib
+
+    guard = loops.LoopGuard()
+    loops.committed(guard, 'COMMIT: edit the selected page')
+    commitment = guard.commitment
+    calls = [('bash', {'command': 'echo ===PAGE=== && cat page.html'}, 'exit 0\nsource')]
+    try:
+        loops._READ_COMMANDS = loops._READ_COMMANDS - {'echo'}
+        assert not loops.discovery_round(guard, calls)
+        assert guard.discovery_rounds == 0
+    finally:
+        importlib.reload(loops)
+    for _ in range(loops.POST_COMMIT_LIMIT):
+        due = loops.discovery_round(guard, calls)
+    assert due
+    assert guard.commitment == commitment

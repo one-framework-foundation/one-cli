@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from onecli.providers.context_metrics import serialize
 
-from onecli.providers.base import response_shapes
+from onecli.providers.base import ProviderResponseError, response_shapes
 
 import http.client
 import json
@@ -21,8 +21,10 @@ import urllib.request
 from onecli import media
 from onecli.providers.base import (USER_AGENT, OnDelta, ProviderError,
                                    ToolCall, Turn, http_error_detail, idle_error,
-                                   sse_payloads, stream_content_seconds,
-                                   stream_idle_seconds,
+                                   estimate_prompt_tokens, first_frame_seconds,
+                                   set_read_timeout, sse_payloads,
+                                   stream_content_seconds, stream_idle_seconds,
+                                   stream_total_seconds,
                                    stream_with_idle_retry, truncated)
 
 ANTHROPIC_VERSION = "2023-06-01"
@@ -31,6 +33,9 @@ ANTHROPIC_VERSION = "2023-06-01"
 class AnthropicWire:
     wire = "anthropic"
     effort_decision: dict | None = None
+    prefill_timeout_s: float | None = None
+    # Set from the backend's declared tool capability (ONE_PROVIDER_TOOLS).
+    chat_only: bool = False
 
     def __init__(self, base_url: str, model: str, api_key: str = "",
                  timeout: float = 600.0, extra_body: dict | None = None,
@@ -117,11 +122,14 @@ class AnthropicWire:
             body["temperature"] = temperature
         if system:
             body["system"] = system
-        if tools:
+        if tools and not self.chat_only:
             body["tools"] = [self._tool_to_anthropic(t) for t in tools]
         if on_delta is not None:
             body["stream"] = True
         body.update(self.extra_body)
+        if self.chat_only:
+            for key in ("tools", "tool_choice", "mcp_servers"):
+                body.pop(key, None)
         from onecli import config
         config.validate_model("", self.base_url, body["model"])
 
@@ -138,14 +146,20 @@ class AnthropicWire:
             headers=self._headers(),
             method="POST",
         )
+        prompt_tokens = estimate_prompt_tokens(req.data or b"")
+        first = min(self.timeout, first_frame_seconds(
+            prompt_tokens, getattr(self, "prefill_timeout_s", None)))
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with urllib.request.urlopen(req, timeout=first) as resp:
                 data = json.loads(resp.read().decode("utf-8", "replace"))
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace")[:800]
             raise ProviderError(f"HTTP {exc.code} from {self._url()}: {http_error_detail(detail)}") from exc
         except (urllib.error.URLError, OSError, TimeoutError,
                 http.client.HTTPException) as exc:
+            stalled = idle_error(exc, first, prompt_tokens)
+            if stalled is not None:
+                raise stalled from exc
             raise ProviderError(f"cannot reach {self._url()}: {exc}") from exc
         except ValueError as exc:
             raise ProviderError(f"non-JSON reply from {self._url()}: {exc}") from exc
@@ -175,14 +189,22 @@ class AnthropicWire:
         stopped = False
         usage: dict = {}
         idle = stream_idle_seconds()
+        prompt_tokens = estimate_prompt_tokens(req.data or b"")
+        first = min(self.timeout, first_frame_seconds(
+            prompt_tokens, getattr(self, "prefill_timeout_s", None)))
 
         try:
-            with urllib.request.urlopen(req, timeout=min(self.timeout, idle)) as resp:
+            with urllib.request.urlopen(req, timeout=first) as resp:
                 for event in sse_payloads(resp, idle_seconds=idle,
-                                          content_seconds=stream_content_seconds()):
+                                          content_seconds=stream_content_seconds(),
+                                          total_seconds=stream_total_seconds(),
+                                          first_frame=(first, prompt_tokens),
+                                          on_line=getattr(on_delta, "wire_activity", None),
+                                          on_first_line=lambda: set_read_timeout(
+                                              resp, min(self.timeout, idle))):
                     etype = event.get("type")
                     if etype == "error":
-                        raise ProviderError(
+                        raise ProviderResponseError(
                             json.dumps(event.get("error") or event)[:400])
                     if etype == "message_start":
                         usage = dict((event.get("message") or {}).get("usage") or {})
@@ -210,7 +232,7 @@ class AnthropicWire:
             raise truncated(self._url()) from exc
         except (urllib.error.URLError, OSError, TimeoutError,
                 http.client.HTTPException) as exc:
-            stalled = idle_error(exc, idle)
+            stalled = idle_error(exc, first, prompt_tokens)
             if stalled is not None:
                 raise stalled from exc
             raise ProviderError(f"cannot reach {self._url()}: {exc}") from exc
@@ -393,12 +415,12 @@ class AnthropicWire:
     @response_shapes
     def _to_turn(data: dict) -> Turn:
         if not isinstance(data, dict):
-            raise ProviderError(f"reply is not a JSON object: {json.dumps(data)[:400]}")
+            raise ProviderResponseError(f"reply is not a JSON object: {json.dumps(data)[:400]}")
         if data.get("type") == "error":
-            raise ProviderError(json.dumps(data.get("error") or data)[:400])
+            raise ProviderResponseError(json.dumps(data.get("error") or data)[:400])
         blocks = data.get("content") or []
         if not isinstance(blocks, list) or any(not isinstance(b, dict) for b in blocks):
-            raise ProviderError("reply content must be a list of objects")
+            raise ProviderResponseError("reply content must be a list of objects")
         text_parts, thinking_parts, calls = [], [], []
         for block in blocks:
             btype = block.get("type")

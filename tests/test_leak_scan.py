@@ -4,7 +4,9 @@ Fixture values are assembled at runtime so this file does not trip the scanner
 it tests.
 """
 import importlib.util
+import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -57,6 +59,7 @@ def test_finding_never_echoes_the_value(tmp_path, capsys):
     assert value not in out.out + out.err
 
 
+@pytest.mark.symlink
 def test_symlink_target_is_scanned(tmp_path):
     (tmp_path / "link").symlink_to(HOME + "/someone/.harnesses")
     assert leak_scan.scan(tmp_path, leak_scan.GENERIC) == [("link", 1, "home_path")]
@@ -104,6 +107,15 @@ def test_split_private_paths(tmp_path, source):
     assert findings == [("split.py", 0, "synthetic_private")]
 
 
+def test_split_private_paths_join_with_slash_on_windows(monkeypatch):
+    # Windows joins with a backslash; the patterns are written with '/'.
+    import ast
+    import ntpath
+    monkeypatch.setattr(leak_scan, "os", SimpleNamespace(path=ntpath))
+    node = ast.parse('Path("hidden") / "deployment" / "worker.py"').body[0].value
+    assert leak_scan.literal_path(node) == "hidden/deployment/worker.py"
+
+
 def test_unrelated_literals_are_not_joined(tmp_path):
     (tmp_path / "separate.py").write_text('a = "hidden"\nb = "deployment"\nc = "worker.py"\n')
     assert leak_scan.scan(tmp_path, {"synthetic_private": r"hidden/deployment/worker\.py"}) == []
@@ -120,3 +132,32 @@ def test_non_git_fallback_skips_generated_caches(tmp_path):
     (tmp_path / "real.bin").write_bytes(b"\0" + leak)
     assert [(f, c) for f, _, c in leak_scan.scan(tmp_path, leak_scan.GENERIC)] == [
         ("real.bin", "home_path")]
+
+
+def test_a_single_file_argument_is_scanned(tmp_path):
+    """A file argument used to report a clean scan of nothing and exit 0."""
+    leak = tmp_path / "leak.py"
+    leak.write_text(_fixture("key = '", "-----BEGIN RSA ", "PRIVATE KEY-----'") + "\n")
+    assert leak_scan.scan(leak, leak_scan.GENERIC) == [("leak.py", 1, "private_key")]
+    assert leak_scan.main([str(leak)]) == 1
+
+
+def test_a_missing_path_fails_loudly(tmp_path):
+    assert leak_scan.main([str(tmp_path / "absent")]) == 2
+
+
+def test_internal_ports_do_not_match_inside_checksums(tmp_path):
+    if not leak_scan.PRIVATE_LIST.exists():
+        pytest.skip("no local internal port patterns")
+    patterns = {k: v for k, v in leak_scan.load_private().items()
+                if k.startswith("internal_port#")}
+    if not patterns:
+        pytest.skip("no local internal port patterns")
+    pattern = next(iter(patterns.values()))
+    port = re.search(r"\d{4,5}", pattern).group()
+    checksum = "a" * 20 + port + "b" * (44 - len(port))
+    target = tmp_path / "stamp.json"
+    target.write_text('"sha256": "' + checksum + '"\n')
+    assert leak_scan.scan(tmp_path, patterns) == []
+    target.write_text("endpoint=localhost:" + port + "/api\n")
+    assert leak_scan.scan(tmp_path, patterns) == [("stamp.json", 1, "internal_port")]

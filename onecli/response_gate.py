@@ -58,6 +58,16 @@ def mode(value):
     return value
 
 def parse(text):
+    # Some providers wrap a valid JSON response in a single Markdown block.
+    # Strip only that wrapper, then validate the whole payload as usual.
+    if not isinstance(text, str):
+        raise ValueError("assessment requires text")
+    text = text.strip(" \t\r\n")
+    opening, _, remainder = text.partition("\n")
+    body, closing_separator, closing = remainder.rpartition("\n")
+    if opening.rstrip("\r") == "```json" and closing_separator and closing == "```":
+        text = body
+
     def unique(pairs):
         result = {}
         for key, value in pairs:

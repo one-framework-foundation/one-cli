@@ -50,6 +50,7 @@ def deep_run_dir(tmp_path, monkeypatch):
     deep = home / ".one-cli" / "runs"
     deep.mkdir(parents=True)
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setattr(orclib, "RUN_DIR", deep)
     return deep
 
@@ -57,12 +58,12 @@ def deep_run_dir(tmp_path, monkeypatch):
 def test_the_report_header_fits_the_width_it_is_capped_at(deep_run_dir):
     _record(deep_run_dir, "s1", "alpha")
     header = _plain(orclib.report(orclib.records()[0]).splitlines()[0])
-    assert "~/.one-cli/runs" in header
+    assert os.path.join("~", ".one-cli", "runs") in header
     assert str(deep_run_dir) not in header
     assert len(header) <= render.width(), header
 
 
 def test_the_empty_store_sentence_is_shortened_too(deep_run_dir):
     line = _plain(orclib.report([]))
-    assert "~/.one-cli/runs" in line
+    assert os.path.join("~", ".one-cli", "runs") in line
     assert str(deep_run_dir) not in line

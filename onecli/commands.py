@@ -167,7 +167,8 @@ def _help(repl: Repl, rest: str) -> str:
     lines = [render.kicker("commands")]
     for cmd in ORDER:
         left = "/" + cmd.name + (f" {cmd.usage}" if cmd.usage else "")
-        line = render.accent(f"  {left:<22}") + render.dim(cmd.summary)
+        # A trailing space, not a wider field: a long usage still gets a gap.
+        line = render.accent(f"  {left:<21} ") + render.dim(cmd.summary)
         # Same gap as the chat's own /help: an alias that is registered and
         # never printed is a command nobody can find.
         if cmd.aliases:
@@ -180,7 +181,7 @@ def _help(repl: Repl, rest: str) -> str:
         for name, cmd in sorted(repl.files.items()):
             left = "/" + name + (f" {cmd.argument_hint}"
                                  if cmd.argument_hint else "")
-            lines.append(render.accent(f"  {left:<22}")
+            lines.append(render.accent(f"  {left:<21} ")
                          + render.dim(cmd.description or _one_line(cmd.body, 48)))
     lines.append("")
     lines.append(render.faint("  @path sends the file with the question · "

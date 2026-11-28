@@ -57,6 +57,9 @@ class Recorder:
         self.path = Path(os.environ.get('ONE_CLI_ANALYSIS_DIR',
                                         str(Path.home() / '.one-cli' / 'analysis'))) / (self.id + '.jsonl')
         self.failed = False
+        self.first_verified_change = None
+        self.acceptance_passed = 0
+        self.acceptance_failed = 0
 
     def retry_count(self):
         return sum(getattr(r.provider, 'output_retries', 0)
@@ -75,6 +78,17 @@ class Recorder:
 
     def event(self, kind, data):
         # Never copy arbitrary callback data: it may contain credentials.
+        if kind in ('artifact_change', 'artifact_verified', 'acceptance_check'):
+            elapsed = round(time.monotonic() - self.started, 6)
+            self.counts[kind] += 1
+            receipt = {'kind': kind, 'elapsed': elapsed}
+            if kind == 'artifact_verified' and self.first_verified_change is None:
+                self.first_verified_change = elapsed
+            if kind == 'acceptance_check':
+                receipt['passed'] = bool(data['passed'])
+                self.acceptance_passed += int(receipt['passed'])
+                self.acceptance_failed += int(not receipt['passed'])
+            self.write(receipt)
         if kind == 'waiting':
             self.wait_started = time.monotonic()
         elif kind == 'turn' and self.wait_started is not None:
@@ -85,6 +99,8 @@ class Recorder:
             self.counts[kind] += 1
         if kind in ('tool_start', 'tool_end'):
             call = data['call']
+            receipt = {'kind': kind, 'tool': call.name,
+                       'elapsed': round(time.monotonic() - self.started, 6)}
             if kind == 'tool_start':
                 self.tools[call.name] += 1
                 body = json.dumps([call.name, call.arguments], sort_keys=True, default=str)
@@ -96,8 +112,11 @@ class Recorder:
                 start = self.calls.pop(call.id, None)
                 if start is not None:
                     self.tool_seconds += time.monotonic() - start
-            self.write({'kind': kind, 'tool': call.name,
-                        'elapsed': round(time.monotonic() - self.started, 6)})
+                exit_code = data.get('exit_code')
+                if type(exit_code) is int:
+                    receipt['exit_code'] = exit_code
+                    self.counts['tool_exit_failures'] += int(exit_code != 0)
+            self.write(receipt)
         elif kind in ('compact', 'fallback', 'loop_advisory', 'empty_retry', 'tool_denied'):
             self.write({'kind': kind, 'elapsed': round(time.monotonic() - self.started, 6)})
 
@@ -107,6 +126,7 @@ class Recorder:
                    'tools': dict(self.tools), 'tool_seconds': round(self.tool_seconds, 6),
                    'unfinished_tool_calls': len(self.calls), 'repeated_calls': self.repeats,
                    'denied_calls': self.counts['tool_denied'],
+                   'tool_exit_failures': self.counts['tool_exit_failures'],
                    'compactions': self.counts['compact'], 'fallbacks': self.counts['fallback'],
                    'loop_advisories': self.counts['loop_advisory'],
                    'empty_retries': self.counts['empty_retry'],
@@ -114,6 +134,12 @@ class Recorder:
                    'retry_scope': 'shared_chain_delta_including_nested_calls',
                    'provider_seconds': round(self.provider_seconds, 6),
                    'provider_timing_scope': 'completed_turn_waits_including_retries',
+                   'applied_changes': self.counts['artifact_change'],
+                   'verified_changes': self.counts['artifact_verified'],
+                   'first_verified_change_seconds': self.first_verified_change,
+                   'acceptance_checks_passed': self.acceptance_passed,
+                   'acceptance_checks_failed': self.acceptance_failed,
+                   'verification_scope': 'builtin_local_file_readbacks_and_configured_done_check',
                    'task_success': 'not_verified'}
         self.write({'kind': 'analysis', 'metrics': metrics,
                     'recommendations': recommendations(metrics)})

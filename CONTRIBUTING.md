@@ -69,3 +69,29 @@ real key events with redraw progress, process exit and exact termios restoration
 The interrupt case sends Ctrl-C while the surface is busy. Copy/paste uses VTE's
 clipboard API; desktop shortcut bindings and macOS are outside this coverage.
 Use the OS Python that can import `gi`, not a virtualenv without those bindings.
+
+## Native Windows development preview
+
+Use the Windows-port checkout with Python 3.12 and PowerShell 5.1 or newer:
+
+```powershell
+py -3.12 -m venv .venv
+.venv\Scripts\python.exe -m pip install -e ".[dev,relay]"
+.venv\Scripts\python.exe -m pytest -m windows -q
+.venv\Scripts\python.exe -m pytest tests/test_windows_terminal.py tests/test_session_resume.py tests/test_session_concurrent.py tests/test_infer_relay.py -q
+.venv\Scripts\python.exe scripts/update-readme.py --check
+.venv\Scripts\python.exe -m build --wheel
+```
+
+The self-hosted Windows workflow also runs the terminal surface suites and the
+installed-wheel smoke test with an isolated home. Its relay acceptance uses a
+real localhost HTTP server with a fixture backend, never paid inference.
+Unix pseudo-terminal, sandbox and serving tests are excluded on Windows;
+passing the selected suites does not validate those excluded features.
+
+Desktop acceptance remains separate: launch the full-screen renderer from
+Windows Terminal and classic console, type and paste Unicode/multiline text,
+resize repeatedly, interrupt a busy turn, exit and check console restoration.
+Open two sessions, save and resume each, and follow the README as a fresh user.
+Record the exact revision, shell, terminal and observed result; CI does not
+prove keyboard/clipboard behavior in a desktop console.

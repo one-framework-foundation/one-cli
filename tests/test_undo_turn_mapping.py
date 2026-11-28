@@ -12,6 +12,7 @@ from __future__ import annotations
 import io
 import os
 import subprocess
+import sys
 import time
 
 import pytest
@@ -61,6 +62,7 @@ def _undo(chat) -> str:
     return chat.err.getvalue()
 
 
+@pytest.mark.skipif(not hasattr(os, 'mkfifo'), reason='FIFOs are POSIX-only')
 def test_a_fifo_does_not_break_the_checkpoint_and_undo_keeps_the_earlier_turn(chat):
     ws = chat.ws
 
@@ -79,6 +81,7 @@ def test_a_fifo_does_not_break_the_checkpoint_and_undo_keeps_the_earlier_turn(ch
     assert [m["content"] for m in chat.messages] == ["one", "done"]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="chmod(0) does not make a directory unreadable on Windows, so no checkpoint fails")
 def test_undo_refuses_when_the_turn_has_no_checkpoint(chat):
     ws = chat.ws
     locked = ws / "locked"
@@ -182,10 +185,12 @@ def test_rollback_deletes_the_checkpoints_it_rolled_past(tmp_path):
     assert not os.path.exists(later)
 
 
+@pytest.mark.skipif(not hasattr(os, 'mkfifo'), reason='FIFOs are POSIX-only')
 def test_git_checkpoint_skips_a_fifo_and_needs_no_git_identity(tmp_path, monkeypatch):
     # No user.name/email anywhere: commit-tree refused, so every git
     # checkpoint failed on a host (or CI runner) without a git identity.
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setenv("EMAIL", "")
@@ -244,6 +249,7 @@ def _undo_arg(chat, arg) -> str:
     return chat.err.getvalue()
 
 
+@pytest.mark.symlink
 def test_startup_sweep_removes_backups_whose_session_is_gone(tmp_path, monkeypatch):
     ws = tmp_path / "ws"
     ws.mkdir()
@@ -255,7 +261,7 @@ def test_startup_sweep_removes_backups_whose_session_is_gone(tmp_path, monkeypat
         assert mgr.create_checkpoint("t") is not None
         return os.path.join(root, sid)
     dead = session_with_backup("crashed")
-    dead_pid = subprocess.Popen(["true"])
+    dead_pid = subprocess.Popen([sys.executable, "-c", ""])
     dead_pid.wait()
     with open(os.path.join(dead, "owner.pid"), "w") as fh:
         fh.write(str(dead_pid.pid))

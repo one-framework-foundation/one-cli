@@ -13,7 +13,7 @@ import pytest
 from onecli import config
 from onecli.agent import Agent
 from onecli.providers import build
-from onecli.providers.base import ProviderError
+from onecli.providers.base import ProviderError, is_transient
 from onecli.providers import opencode_sdk as sdk
 
 
@@ -102,6 +102,20 @@ def test_transport_errors_never_forward_secrets(monkeypatch, output):
     assert 'secret' not in str(error.value) and output not in str(error.value)
 
 
+def test_host_never_loads_the_workspace_env_file(monkeypatch):
+    # Bun auto-loads ./.env; a workspace .env must not configure the vendor host.
+    monkeypatch.setenv('ONE_OPENCODE_SDK_DIR', 'unused')
+    argv = []
+    class Child:
+        returncode = 0
+        def communicate(self, *a, **kw):
+            return '{"version":1}', None
+    monkeypatch.setattr(sdk.subprocess, 'Popen', lambda args, **kw: argv.extend(args) or Child())
+    sdk._request({}, 1)
+    assert argv[:2] == ['bun', '--no-env-file'] and argv[2].endswith('opencode_transport.mjs')
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='the OpenCode SDK transport is POSIX-only by design')
 @pytest.mark.parametrize('cancel', [False, True])
 def test_timeout_and_cancellation_reap_owned_process(monkeypatch, cancel):
     monkeypatch.setenv('ONE_OPENCODE_SDK_DIR', 'unused')
@@ -142,7 +156,17 @@ def vendor(monkeypatch, tmp_path):
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             seen.append(body)
-            tool = body['messages'][-1].get('content') == 'tool please'
+            prompt = body['messages'][-1].get('content')
+            if prompt in ('fixture status 400', 'fixture status 503'):
+                status = int(prompt.rsplit(' ', 1)[-1])
+                payload = b'{"error":{"message":"private upstream details"}}'
+                self.send_response(status)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            tool = prompt == 'tool please'
             message = {'role': 'assistant', 'content': None if tool else 'fixture text'}
             if tool:
                 message['tool_calls'] = [{'index': 0, 'id': 'call_fixture', 'type': 'function',
@@ -213,6 +237,18 @@ def test_real_sdk_policy_and_error_redaction(vendor, monkeypatch):
     assert not seen
 
 
+@pytest.mark.parametrize(('status', 'transient'), [(503, True), (400, False)])
+def test_real_sdk_http_failure_keeps_retry_classification(vendor, status, transient):
+    seen, _ = vendor
+    provider = sdk.OpenCodeSDK('fixture/fixture-model', 30)
+    with pytest.raises(ProviderError) as error:
+        provider.chat([{'role': 'user', 'content': f'fixture status {status}'}])
+    assert is_transient(error.value) is transient
+    assert f'HTTP {status}' in str(error.value)
+    assert 'private upstream details' not in str(error.value)
+    assert seen
+
+
 def test_real_sdk_drives_onecli_agent_loop(vendor):
     seen, _ = vendor
     Path('example.txt').write_text('actual local file contents')
@@ -222,3 +258,62 @@ def test_real_sdk_drives_onecli_agent_loop(vendor):
     assert result.stopped == 'answered' and result.text == 'fixture text'
     assert result.tool_calls == 1 and len(seen) == 2
     assert 'actual local file contents' in seen[1]['messages'][-1]['content']
+
+
+def test_real_sdk_ignores_a_workspace_env_file(vendor):
+    # A .env from another operating system set an absolute TMPDIR that this
+    # platform cannot create; that broke every turn in the workspace.
+    seen, _ = vendor
+    Path('.env').write_text('TMPDIR=/proc/onecli-unwritable/T/\n')
+    turn = sdk.OpenCodeSDK('fixture/fixture-model', 30).chat([{'role': 'user', 'content': 'hello'}])
+    assert turn.text == 'fixture text' and len(seen) == 1
+
+
+def test_real_sdk_host_failure_is_not_an_invalid_request(vendor, monkeypatch):
+    seen, _ = vendor
+    monkeypatch.setenv('TMPDIR', '/proc/onecli-unwritable/T/')
+    with pytest.raises(ProviderError, match='sdk_unavailable'):
+        sdk.OpenCodeSDK('fixture/fixture-model', 30).chat([{'role': 'user', 'content': 'hello'}])
+    assert not seen
+
+
+def test_sdk_dir_defaults_to_the_documented_install(monkeypatch, tmp_path):
+    monkeypatch.delenv('ONE_OPENCODE_SDK_DIR', raising=False)
+    monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path))
+    assert sdk.sdk_dir() == ''
+    (tmp_path / 'one-opencode-sdk' / 'node_modules' / '@opencode' / 'sdk').mkdir(parents=True)
+    assert sdk.sdk_dir() == str(tmp_path / 'one-opencode-sdk')
+    monkeypatch.setenv('ONE_OPENCODE_SDK_DIR', '/explicit')
+    assert sdk.sdk_dir() == '/explicit'
+
+
+def test_vendor_database_is_opencodes_own_login_store(monkeypatch, tmp_path):
+    """The SDK default database is in memory, which hid every stored OpenCode
+    login: opencode-go models reported model_unavailable while the opencode
+    CLI served them."""
+    monkeypatch.delenv('ONE_OPENCODE_DATABASE', raising=False)
+    monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path))
+    assert sdk.vendor_database() == ''
+    db = tmp_path / 'opencode' / 'opencode.db'
+    db.parent.mkdir()
+    db.write_bytes(b'')
+    assert sdk.vendor_database() == str(db)
+    monkeypatch.setenv('ONE_OPENCODE_DATABASE', '')
+    assert sdk.vendor_database() == ''
+
+
+def test_request_hands_the_vendor_database_to_the_host(monkeypatch, tmp_path):
+    monkeypatch.setenv('ONE_OPENCODE_SDK_DIR', 'unused')
+    monkeypatch.setenv('ONE_OPENCODE_DATABASE', str(tmp_path / 'vendor.db'))
+    seen = {}
+    class Child:
+        returncode = 0
+        def communicate(self, *a, **kw):
+            return '{"version":1}', None
+    def spawn(*a, **kw):
+        seen.update(kw['env'])
+        return Child()
+    monkeypatch.setattr(sdk.subprocess, 'Popen', spawn)
+    sdk._request({}, 1)
+    assert seen['ONE_OPENCODE_DATABASE'] == str(tmp_path / 'vendor.db')
+    assert seen['ONE_OPENCODE_SDK_DIR'] == 'unused'

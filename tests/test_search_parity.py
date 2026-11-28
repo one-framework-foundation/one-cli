@@ -102,17 +102,21 @@ def test_backends_give_identical_ranked_output(corpora, backend, pattern, glob):
 def test_ranking_recall_and_announced_cuts(corpora):
     repo, plain = corpora
     out = search.search(str(plain), "dream world", backend="python", max_results=12)
-    files = [line.split(":")[0].replace(str(plain) + "/", "")
-             for line in out.splitlines() if line.startswith(str(plain)) and ":" in line]
+    # Strip the root before splitting: on Windows it starts with a drive
+    # letter, and splitting on the first ":" returned "C".
+    root = str(plain)
+    hits = [line[len(root) + 1:].replace("\\", "/")
+            for line in out.splitlines() if line.startswith(root) and ":" in line[len(root):]]
+    files = [hit.split(":")[0] for hit in hits]
     order = list(dict.fromkeys(files))
     # Both terms and the name beat one term; the binary file is never a hit.
     assert order[0] == "docs/dream_world.md"
     assert order.index("docs/notes.md") > order.index("src/crlf.txt")
     assert "bin/blob.bin" not in out
-    assert "src/crlf.txt:1:dream world\n" in out.replace(str(plain) + "/", "") + "\n"
+    assert "src/crlf.txt:1:dream world" in hits
     capped = search.search(str(plain), "world", backend="python", max_results=9)
     # Densest file first; context lines marked '-' like grep -C; every cut counted.
-    assert capped.splitlines()[1] == f"{plain}/src/world.py-1-import os"
+    assert capped.splitlines()[1] == os.path.join(str(plain), "src", "world.py") + "-1-import os"
     assert "(+11 more matching lines in this file)" in capped
     assert "more matching lines truncated" in capped
     assert search.WALK_NOTE in capped

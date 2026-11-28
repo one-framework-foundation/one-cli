@@ -2,6 +2,12 @@
 
 ## 0.1.1
 
+- Headless callers can use `--no-tools` to suppress model tool schemas and
+  MCP startup. File mentions are passed as literal text.
+- `--soft-turn-seconds` begins finalization at the next model-step boundary.
+  A running request or command can extend the turn beyond the limit. If a
+  done check fails after the soft limit, the reserved answer turn ends with
+  a time-budget stop reason.
 - A run that makes a decision in a checkpoint reply now executes the calls in
   that same reply instead of stopping without progress.
 - Missing optional integrations no longer change the built-in tool list: the
@@ -9,6 +15,9 @@
   you configure.
 - A drop-in's key is chosen by its wire: an OpenAI-wire endpoint never sends
   an Anthropic key, and both drop-in readers agree.
+- `ONE_PROVIDER_TOOLS=none` in a drop-in declares a tool-incapable model: it is
+  sent no tool schemas and answers in plain chat, so a small model no longer
+  turns a greeting into a tool call.
 - Permission clauses on MCP tools match any string argument; a clause on a
   tool that takes none is refused instead of silently never matching.
 - `one-chat`: a provider error after a tool call keeps the turn and records
@@ -203,6 +212,8 @@ command is `one`.
 - Store session updates as deltas to keep transcript growth linear. Write a full
   messages record on the first write in a process, after cache eviction, after
   an external write, or after a history rewrite; checkpoints are not periodic.
+  A resume (`-r`) counts as a prior write: the transcript it read is the base,
+  so a run per turn appends a delta instead of the whole history again.
   Older readers see only the last full record and can miss all later deltas.
   Invalidate cached state after external transcript writes before appending
   messages, metadata or todos.

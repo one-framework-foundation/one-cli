@@ -7,6 +7,7 @@ while it is still being written), and a mocked Popen would prove none of it.
 
 from __future__ import annotations
 
+import sys
 import time
 
 from onecli import jobs as joblib
@@ -120,11 +121,23 @@ def test_close_stops_survivors_and_names_them(tmp_path):
 
 def test_output_pages_a_long_log(tmp_path):
     store = joblib.JobStore("s", tmp_path)
-    job = store.start("seq 1 500", str(tmp_path))
+    # Jobs run PowerShell on Windows.
+    job = store.start("1..500" if sys.platform == "win32" else "seq 1 500", str(tmp_path))
     assert _settle(job, store)
     window = store.output(job.id, offset=100, limit=5)
     assert "\n101\n102\n103\n104\n105" in window
     assert "up to 5" in window  # Streaming windows do not scan for a total.
+
+
+def test_output_folds_a_crlf_log(tmp_path):
+    """A PowerShell job's log has CRLF line ends; the pager returns plain lines."""
+    store = joblib.JobStore("s", tmp_path)
+    job = store.start("echo one", str(tmp_path))
+    assert _settle(job, store)
+    job.log.write_bytes(b"".join(b"%d\r\n" % n for n in range(1, 11)))
+    window = store.output(job.id, offset=2, limit=3)
+    assert window.endswith("\n3\n4\n5")
+    assert "\r" not in window
 
 
 def test_offset_past_the_end_says_so(tmp_path):

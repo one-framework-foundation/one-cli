@@ -6,6 +6,7 @@ behaviour in the agent loop, using small command guards written per test.
 
 from __future__ import annotations
 
+import shlex
 import textwrap
 
 import pytest
@@ -166,7 +167,7 @@ class _Provider:
 def test_a_denied_call_never_reaches_the_tool(tmp_path):
     ran = tmp_path / "ran"
     agent = Agent(
-        _Provider(arguments={"command": f"touch {ran}"}),
+        _Provider(arguments={"command": f"touch {shlex.quote(ran.as_posix())}"}),
         workspace=str(tmp_path),
         guard=guard.build(read_only=True),
     )
@@ -186,7 +187,7 @@ def test_the_model_is_told_why_it_was_refused(tmp_path):
 
 def test_an_allowed_call_still_runs(tmp_path):
     ran = tmp_path / "ran"
-    agent = Agent(_Provider(arguments={"command": f"touch {ran}"}),
+    agent = Agent(_Provider(arguments={"command": f"touch {shlex.quote(ran.as_posix())}"}),
                   workspace=str(tmp_path), guard=guard.build())
     result = agent.run("go")
     assert ran.exists()
@@ -195,7 +196,7 @@ def test_an_allowed_call_still_runs(tmp_path):
 
 def test_no_guard_at_all_is_the_old_behaviour(tmp_path):
     ran = tmp_path / "ran"
-    agent = Agent(_Provider(arguments={"command": f"touch {ran}"}),
+    agent = Agent(_Provider(arguments={"command": f"touch {shlex.quote(ran.as_posix())}"}),
                   workspace=str(tmp_path))
     agent.run("go")
     assert ran.exists()
@@ -208,7 +209,7 @@ def test_no_guard_at_all_is_the_old_behaviour(tmp_path):
 def test_on_event_can_deny_with_a_dict(tmp_path):
     ran = tmp_path / "ran"
     agent = Agent(
-        _Provider(arguments={"command": f"touch {ran}"}),
+        _Provider(arguments={"command": f"touch {shlex.quote(ran.as_posix())}"}),
         workspace=str(tmp_path),
         on_event=lambda kind, data: (
             {"deny": "host said no"} if kind == "tool_start" else None
@@ -222,7 +223,7 @@ def test_on_event_can_deny_with_a_dict(tmp_path):
 def test_on_event_returning_none_still_only_watches(tmp_path):
     ran = tmp_path / "ran"
     seen = []
-    agent = Agent(_Provider(arguments={"command": f"touch {ran}"}),
+    agent = Agent(_Provider(arguments={"command": f"touch {shlex.quote(ran.as_posix())}"}),
                   workspace=str(tmp_path),
                   on_event=lambda kind, data: seen.append(kind))
     agent.run("go")
